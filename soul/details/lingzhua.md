@@ -127,6 +127,19 @@ cp -r ~/.openclaw/backup-<日期>/openclaw ~/.npm-global/lib/node_modules/opencl
 systemctl --user restart openclaw-gateway.service
 ```
 
+## 升级路径 2026.10.5 → 2026.10.33（2026-11-23 实操）
+
+- 走 `extended-stable` 通道（同 minor，只有修补），不要直接跳 2026.11.x（跨 minor 有 plugin installs.json / SQLite 索引不一致的老坑）
+- 关键必经步骤：**新版会拒绝启动**（exit 78），报 `agent database uses schema version 25 ... run openclaw doctor --fix` → 必须让 doctor 做 v25→v27 迁移，否则 sessions 全不可用
+- doctor 迁移 146MB agent 库耗时 **10 分钟以上**，期间日志只有 `┌ OpenClaw doctor`，这是正常的（子进程在 25% CPU 跑）
+- **坑**：doctor 用 SSH 管道跑会被 SIGTERM（"Doctor interrupted by SIGTERM"）。必须在 NAS 本地脱离终端：
+  `setsid nohup openclaw doctor --fix --non-interactive > /home/YDL/doctor-<date>.log 2>&1 < /dev/null &`
+- `openclaw gateway stop` 不带 `--force` 只会提示不会停，要 `openclaw gateway stop --force`
+- npm 11 默认拦 install scripts，openclaw 的 postinstall（bundled plugins）不跑，要加 `--allow-scripts=@google/genai,esbuild,protobufjs,openclaw`
+- 备份清单：`~/.openclaw/backup-<date>-pre<ver>/`（旧 npm 包 + openclaw.json + identity + `sqlite3 .backup` 的 state & agent 两个库）
+- 升级后 `openclaw status` 的 `Update run: ⚠️ abandoned` 是历史残留提示，不影响运行
+- 端到端验证用 `openclaw message send --channel feishu --target user:<open_id> -m "..."`，比 `agent --message` 轻，不会污染主 session 上下文
+
 ## 重启 Gateway
 
 ⚠️ **纠正**：灵爪 Gateway 是 systemd user-level 托管，正常用 systemctl：
