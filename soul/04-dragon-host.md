@@ -100,6 +100,27 @@ curl -X PUT http://127.0.0.1:9090/proxies/一键代理 -d '{"name":"香港故转
 - **CPU 占用 ~3% / 内存 ~47MB**，轻量
 - a-stock-data 部署在本机，CLI 走 `~/.hermes/skills/a-stock-data/scripts/fetch_data.py`
 
+## 141 网络：双归属 + 网关统一（2026-11-26 老大定，已改并实测）
+
+| 接口 | 硬件 | IP | 默认路由 |
+|---|---|---|---|
+| `enx000ec67f1214` | USB ASIX AX88179（千兆，主用） | 192.168.31.141 静态 | via **.50** metric 50 |
+| `wlp3s0` | Atheros **AR9485**（11n 1×1，**只支持 2.4G**） | DHCP .132 | via **.50** metric 600（原经 .1，已改） |
+| `enp4s0f2` | 板载 RTL8111（千兆） | — | 上不了链（详见下） |
+
+**无线连接的三项设置（缺一项就白改）**：`ipv4.never-default=yes` + 手写 `ipv4.routes "0.0.0.0/0 192.168.31.50 600"` + `ipv4.ignore-auto-dns=yes` + `ipv4.dns 192.168.31.50`。
+目的：有线断、切无线时**DNS 不跳到 .1**——`dig @192.168.31.1 www.google.com` 返回 `185.45.5.35`（污染），`@.50` 返回真实 `142.251.x`。切换被污染 DNS 接管 = "国内通、国外挂"，最容易被误判成代理故障。
+
+**配置落盘位置**：`/etc/netplan/90-NM-<uuid>.yaml`（NM 自动回写，重启保留）。`/etc/NetworkManager/system-connections/` 是**空的**，别去那里找。改 netplan 字段受保护要 sudo。
+
+**实测（2026-11-26）**：`nmcli con down 有线连接2` → 选路自动 `via .50 dev wlp3s0`，ping 1.1.1.1 零丢包、`curl baidu 200`；恢复有线后回到 0.5–0.7ms。无线到 .50 是 3.8–10.4ms（2.4G ch6 挤 11 个邻居），**只能兜底，不能跑带宽**。
+
+**板载网口诊断结论**（2026-11-26）：驱动/PCIe/PHY 全正常（MDIO 读到 `0x001cc915` RTL8211E rev5、能力集完整、autocompare 正常），但 **carrier 恒 0、任何速率强制都协商不上、两次启动 0 次 link up、rx/tx 计数全 0** → 链路侧无信号。优先查网线/对端口，别急着换主板。
+
+**Tailscale（2026-11-26 起禁用）**：`systemctl disable --now tailscaled`，`tailscale0` 已消失。原因：登录凭证丢失（NeedsLogin）+ 141 是笔记本不适合当入口节点。旧 CLI `/usr/local/bin/tailscale`（1.96.4）遮住了 apt 的 1.104.7，已移走。
+
+**遗留脏配置**：`ip rule 100 from 192.168.31.102 lookup 2022`，表 2022 不存在（mihomo 时代残留，10/30 已删 mihomo），空跑无害。
+
 ## 详细文档位置
 
 | 主题 | 文档 |
