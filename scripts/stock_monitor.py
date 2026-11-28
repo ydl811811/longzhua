@@ -22,6 +22,7 @@
 
 import os
 import re
+import subprocess
 import sys
 import json
 import time
@@ -106,6 +107,51 @@ def get_effective_stop_loss(cfg, tp_list):
                 except (TypeError, ValueError):
                     pass
     return max(vals) if vals else None
+
+
+# ─── 大盘状态闸门（2026-11-27，回测结论：跌市里回踩 10 日转负）──────────────
+_REGIME_CACHE = os.path.expanduser("~/.hermes/cache/regime_cache.json")
+
+
+def market_regime():
+    """上证 20 日涨幅 → {'pct','state','close','date'}，当日缓存。
+
+    跌市（pct ≤ 0）：建仓信号附「建议半仓」提示。不阻断信号，只提示——
+    回测显示跌市 2-5 日仍有微弱正超额，一刀切空仓会错过反弹。
+    """
+    today = datetime.now().date().isoformat()
+    try:
+        c = json.load(open(_REGIME_CACHE))
+        if c.get("date") == today:
+            return c
+    except Exception:
+        pass
+    try:
+        now = int(time.time() * 1000)
+        start = now - 45 * 86400000
+        p = subprocess.run(
+            ["hithink-finance", "index", "history", "--thscode", "000001.SH",
+             "--start-ms", str(start), "--end-ms", str(now), "--format", "json"],
+            capture_output=True, text=True, timeout=25)
+        d = json.loads(p.stdout)
+        items = d["data"]["item"]
+        if isinstance(items, dict):
+            items = [items]
+        rows = []
+        for it in items:
+            sub = it.get("item") if "item" in it else [it]
+            rows += [(x["date_ms"], x["close_price"]) for x in sub
+                     if x.get("date_ms") and x.get("close_price")]
+        rows.sort()
+        if len(rows) < 21:
+            return None
+        pct = rows[-1][1] / rows[-21][1] - 1
+        out = {"date": today, "pct": pct, "state": "up" if pct > 0 else "down",
+               "close": rows[-1][1]}
+        json.dump(out, open(_REGIME_CACHE, "w"))
+        return out
+    except Exception:
+        return None
 
 
 def get_add_position_list(cfg):
@@ -193,14 +239,32 @@ def state_save(s):
 
 
 def state_should_trigger(state, code, tier):
-    """放行判定 —— 2026-11-18 起：条件成立即推送，取消「当日重复触发静默」。
+    """放行判定 —— 条件成立即推送（2026-11-18 老大定的语义，2026-11-24 复核保留）。
 
-    旧语义：同一交易日 + 同一标的 + 同一维度当日只放行一次（当日触发过就静默）。
-    新语义：**条件成立就推送**，不再拿「当日是否已推过」当抑制条件。
-    state 文件仍按原形状写 {'date': str, 'triggered': {code: [tier, ...]}}，
-    triggered 仅作留痕（排障时看今天推过哪些维度），**不参与放行判断**。
+    这里**不做任何当日去重/屏蔽**。噪音要从「触发条件不准」上治：
+    建仓类信号必须在 YAML 里写清确认条件（confirm_bullish / confirm_vol_max /
+    confirm_low_floor），由 _confirm_gate() 逐条校验；条件不成立就不出声，
+    而不是先出声再把重复的静音。
+
+    ⚠️ 例外（2026-11-25 新增）：**状态型**线（warn_line 跌破预警线、alert_drop_pct
+    日内跌幅）不是「条件成立即事件」，而是会持续几小时的状态。这类线走
+    state_first_today() 单日首次触发，否则每 5 分钟一条 = 刷屏。
+    stop_loss / watch_line / TP / 建仓信号仍走本函数，行为不变。
     """
     return True
+
+
+def state_first_today(state, code, tier):
+    """状态型线专用：当日首次触发返回 True，当日已推过返回 False（不改 state）。
+
+    2026-11-25 起因 159516 低开 -4.5% 全天零推送而加：它只有 stop_loss 0.455
+    一条线，没有日内跌幅/破位预警，跌 4 个点也「不算触发」。
+    """
+    today = datetime.now().strftime('%Y-%m-%d')
+    if state.get('date') != today:
+        return True
+    return tier not in (state.get('triggered', {}).get(code) or [])
+
 
 def state_mark(state, code, tier):
     today = datetime.now().strftime('%Y-%m-%d')
@@ -212,7 +276,47 @@ def state_mark(state, code, tier):
     return state
 
 
-# ─── 数据抓取（腾讯 qt.gtimg.cn）────────────────────────────────────────
+# ─── 数据抓取（腾讯 qt.gtimg.cn，失败时同花顺兜底）────────────────────────
+def hithink_fallback(code, market='sz'):
+    """腾讯不可用时的价格兜底（同花顺快照）。
+
+    股票走 market snapshot，ETF/LOF 走 fund snapshot（market 域不含基金）。
+    只有价格类字段；五档比缺失 → ratio=0。
+    后果：建仓信号（需要 ratio_min 确认）不会触发，止损/止盈/预警照常按价格判定。
+    这是刻意的保守降级：宁可漏一次建仓提示，也不误发。
+    """
+    suf = 'SH' if market == 'sh' else 'SZ'
+    ths = f'{code}.{suf}'
+    it = None
+    for args in (['market', 'snapshot', '--thscodes', ths],
+                 ['fund', 'snapshot', '--thscode', ths]):
+        try:
+            p = subprocess.run(['hithink-finance'] + args + ['--format', 'json'],
+                               capture_output=True, text=True, timeout=15)
+            item = (json.loads(p.stdout).get('data') or {}).get('item') or []
+            if item and item[0].get('last_price'):
+                it = item[0]
+                break
+        except Exception:
+            continue
+    if not it:
+        return None
+    price = it['last_price']
+    prev = it.get('prev_price') or price
+    return {
+        'price': price, 'prev': prev,
+        'open': it.get('open_price') or price,
+        'high': it.get('high_price') or price,
+        'low': it.get('low_price') or price,
+        'chg_pct': (price / prev - 1) * 100 if prev else 0,
+        'volume': int(it.get('volume') or 0),
+        'ratio': 0, 'vol_ratio': None,
+        'buy_vols': [0] * 5, 'sell_vols': [0] * 5,
+        'quote_ts': datetime.now().strftime('%Y%m%d%H%M%S'),
+        'src': 'ths_fallback',
+    }
+
+
 def fetch_stock(code, market='sz'):
     """返回 dict: price, prev_close, open, high, low, change_pct, volume, ratio(五档比)"""
     prefix = 'sh' if market == 'sh' else 'sz'
@@ -222,14 +326,17 @@ def fetch_stock(code, market='sz'):
         with urllib.request.urlopen(req, timeout=10) as resp:
             raw = resp.read().decode('gbk')
     except Exception as e:
-        return {'err': f'fetch: {e}'}
+        fb = hithink_fallback(code, market)
+        return fb if fb else {'err': f'fetch: {e}'}
 
     m = re.search(r'v_' + prefix + str(code) + r'="([^"]+)"', raw)
     if not m:
-        return {'err': 'no_match'}
+        fb = hithink_fallback(code, market)
+        return fb if fb else {'err': 'no_match'}
     parts = m.group(1).split('~')
     if len(parts) < 35:
-        return {'err': 'short_data'}
+        fb = hithink_fallback(code, market)
+        return fb if fb else {'err': 'short_data'}
 
     try:
         price     = float(parts[3])
@@ -254,13 +361,15 @@ def fetch_stock(code, market='sz'):
             'high': high, 'low': low, 'chg_pct': chg_pct,
             'volume': int(parts[6]) if len(parts) > 6 else 0,
             'ratio': ratio,
+            'vol_ratio': float(parts[49]) if len(parts) > 49 and parts[49] else None,
             'buy_vols': buy_vols, 'sell_vols': sell_vols,
             # 行情快照时间戳 YYYYMMDDHHMMSS（parts[30]）——用于判定 high/low
             # 属于哪一天，避免盘前拿到上一交易日残留极值。
             'quote_ts': parts[30] if len(parts) > 30 else '',
         }
     except (ValueError, IndexError) as e:
-        return {'err': f'parse: {e}'}
+        fb = hithink_fallback(code, market)
+        return fb if fb else {'err': f'parse: {e}'}
 
 
 # ─── 持仓监控 ─────────────────────────────────────────────────────────────
@@ -298,8 +407,77 @@ def resolve_extremes(data):
     return up_price, down_price, day_high, day_low
 
 
+# ─── ATR14（止损缓冲带用）────────────────────────────────────────────────
+_ATR_CACHE_FILE = os.path.expanduser('~/.hermes/cache/atr14_cache.json')
+
+
+def get_atr14(code, market='sz'):
+    """14 日 ATR（绝对价）。股票 market history / ETF fund history，当日缓存。
+
+    取不到返回 None —— 调用方此时退回原始止损口径（不引入新风险）。
+    """
+    code = str(code)
+    today = datetime.now().strftime('%Y%m%d')
+    cache = {}
+    try:
+        with open(_ATR_CACHE_FILE) as f:
+            cache = json.load(f)
+    except Exception:
+        cache = {}
+    hit = cache.get(code) or {}
+    if hit.get('date') == today:
+        return hit.get('atr')
+
+    suf = 'SH' if market == 'sh' else 'SZ'
+    ths = f'{code}.{suf}'
+    now_ms = int(time.time() * 1000)
+    start_ms = now_ms - 40 * 86400000
+    rows = []
+    for cmd in (['market', 'history'], ['fund', 'history']):
+        try:
+            p = subprocess.run(['hithink-finance', '--source', 'remote'] + cmd +
+                               ['--thscode', ths, '--start-ms', str(start_ms),
+                                '--end-ms', str(now_ms), '--format', 'json'],
+                               capture_output=True, text=True, timeout=25)
+            items = (json.loads(p.stdout).get('data') or {}).get('item') or []
+            if len(items) >= 15:
+                rows = items
+                break
+        except Exception:
+            continue
+
+    atr = None
+    if len(rows) >= 15:
+        trs, prev = [], None
+        for r in rows[-15:]:
+            h, low_, c = r['high_price'], r['low_price'], r['close_price']
+            if prev is not None:
+                trs.append(max(h - low_, abs(h - prev), abs(low_ - prev)))
+            prev = c
+        if trs:
+            atr = round(sum(trs) / len(trs), 4)
+
+    cache[code] = {'date': today, 'atr': atr}
+    try:
+        os.makedirs(os.path.dirname(_ATR_CACHE_FILE), exist_ok=True)
+        with open(_ATR_CACHE_FILE, 'w') as f:
+            json.dump(cache, f)
+    except Exception:
+        pass
+    return atr
+
+
+TAIL_CONFIRM_FROM = dtime(14, 50)
+
+
+def in_tail_window(now=None):
+    """尾盘确认窗口：14:50 之后（现价 ≈ 收盘价）"""
+    return (now or datetime.now()).time() >= TAIL_CONFIRM_FROM
+
+
 def check_position(code, name, market, cfg, state):
     """持仓：止损 / 观察线 / TP1-3 / 补仓位"""
+    name = f'{name}({code})'   # 老大要求：预警信息一律带代码
     if cfg.get('status') != 'holding':
         return None  # 只监控 holding 状态的持仓
 
@@ -333,21 +511,42 @@ def check_position(code, name, market, cfg, state):
     if obs_on:
         sl = float(obs['exit_line'])   # 显示用红线改成离场线
     tp_list = get_take_profit_list(cfg)
-    # ── 2026-11-10 新增：生效止损 = max(基础 stop_loss, 已成交 TP 的移动止损) ──
-    # 触发口径 = 盘中触发（live price ≤ 生效止损即推），不采用收盘确认。
-    # 依据（515790 300 日样本重算）：同止损位下收盘确认→次日开盘仅 +1.4pp 胜率，
-    # 尾部却由 -208 元恶化到 -519 元（跳空风险），故否决收盘确认。
+    # ── 2026-11-27 止损口径改 A+B（老大定，159516 插针教训）──────────────
+    # A 收盘确认：14:50 后 现价 ≤ 生效止损 才判止损（现价≈收盘价），插针不误杀
+    # B 缓冲带：盘中最低价 跌破 (生效止损 − 0.5×ATR14) 立即判止损，防崩盘/跳空
+    #   中间态（插针到止损位附近但未穿缓冲带）不推消息，只算没触发
+    # 历史：2026-11-10 曾否决「纯收盘确认」（515790 300日样本尾部 -208→-519），
+    #      所以保留缓冲带做盘中第一道防线，两者并用。
+    # ATR 取不到时（get_atr14=None）退回原始口径：盘中最低价 ≤ 止损即推。
     eff_sl = get_effective_stop_loss(cfg, tp_list)
-    if not obs_on and eff_sl is not None and down_price <= eff_sl:
+    if not obs_on and eff_sl is not None:
+        eff_sl = float(eff_sl)
+        atr = get_atr14(code, market)
+        buf = round(0.5 * atr, 4) if atr else 0.0
+        hard = round(eff_sl - buf, 4)
+        hit = None
+        if buf > 0:
+            if in_tail_window() and price <= eff_sl:
+                hit = 'close'
+            elif down_price <= hard:
+                hit = 'buffer'
+        elif down_price <= eff_sl:
+            hit = 'legacy'
+
         tier = 'stop_loss'
-        if state_should_trigger(state, code, tier):
+        if hit and state_should_trigger(state, code, tier):
             base_sl = cfg.get('stop_loss')
-            trail = (cfg.get('trailing_stop') or {})
             moved = ''
             if base_sl is not None and eff_sl != float(base_sl):
                 moved = f'（已移动止损，基础 {base_sl} → {eff_sl}）'
             extra = f'（当日最低 {day_low:.3f}）' if day_low and day_low < price else ''
-            msg = f'🔴 {name} 触发止损！现价{price:.3f}{extra} ≤ 止损{eff_sl}{moved}，请确认卖出'
+            if hit == 'close':
+                msg = f'🔴 {name} 收盘确认跌破止损！现价{price:.3f}{extra} ≤ 止损{eff_sl}{moved}，请确认卖出'
+            elif hit == 'buffer':
+                msg = (f'🔴 {name} 击穿止损缓冲带！现价{price:.3f}{extra} ≤ {hard}'
+                       f'（止损{eff_sl} − 0.5ATR={buf}）{moved}，请确认卖出')
+            else:
+                msg = f'🔴 {name} 触发止损！现价{price:.3f}{extra} ≤ 止损{eff_sl}{moved}，请确认卖出'
             send_feishu(msg, '🔴')
             state = state_mark(state, code, tier)
             return msg, state
@@ -363,17 +562,50 @@ def check_position(code, name, market, cfg, state):
             state = state_mark(state, code, tier)
             return msg, state
 
+    # 2a. 日内跌幅预警（2026-11-25 新增，事件型：当日首次触发推一次）
+    # 背景：159516 11/25 低开一路杀到 -4.47%，台账只有 stop_loss 0.455 一条线，
+    #       跌幅再大也「不构成触发」→ 老大全天收不到任何提醒，以为没监控。
+    # 语义 = 只提醒，不动仓位；阈值按持仓的波动率给（成长/半导体 -4%，宽基 -2.5%）。
+    drop_l = cfg.get('alert_drop_pct')
+    if drop_l is not None and data['chg_pct'] <= float(drop_l):
+        tier = 'intraday_drop'
+        if state_should_trigger(state, code, tier) and state_first_today(state, code, tier):
+            extra = f'（当日最低 {day_low:.3f}）' if day_low and day_low < price else ''
+            msg = (f'📉 {name} 日内跌幅预警！现价{price:.3f}（{data["chg_pct"]:+.2f}%）{extra} '
+                   f'≤ 阈值{drop_l:g}%（仅预警，不动仓位）。硬止损 {eff_sl}。')
+            send_feishu(msg, '📉')
+            state = state_mark(state, code, tier)
+            return msg, state
+
     # 2b. 预警线（2026-11-10 新增，515790 0.722）
     # 语义 = 只提醒，不减仓不清仓；与 stop_loss 分属不同字段 + 不同去重档位（tier=warn_line）。
     # 排序在止损之后：价格同时跌破 0.708 与 0.722 时，止损优先（硬风控 > 提示）。
+    # 2026-11-25：改为当日首次触发（状态型线，否则每 5 分钟一条）。
     warn_l = cfg.get('warn_line')
     if warn_l and down_price <= float(warn_l):
         tier = 'warn_line'
-        if state_should_trigger(state, code, tier):
+        if state_should_trigger(state, code, tier) and state_first_today(state, code, tier):
             extra = f'（当日最低 {day_low:.3f}）' if day_low and day_low < price else ''
             msg = (f'⚠️ {name} 跌破预警线！现价{price:.3f}{extra} ≤ {warn_l}（仅预警，不减仓不清仓）。'
                    f'硬止损 {eff_sl}，跌破才清仓。')
             send_feishu(msg, '⚠️')
+            state = state_mark(state, code, tier)
+            return msg, state
+
+    # 2c. 收盘减仓线（2026-11-25 新增，收盘确认型）
+    # 背景：159516 我在对话里给了「收盘 < 0.487 减半」，但这条规则从未落进台账 →
+    #   当天收 0.470（-8.74%）跌破减仓线，脚本全程沉默，老大问「为什么没提醒减仓」。
+    # 教训：对话里的价位规则 = 不存在。凡是我嘴上说过的线，必须落成字段。
+    # 语义 = 只在 14:50 之后用「现价（≈收盘价）」判断，避免盘中插针误触发；
+    #        未执行则每日重推一次（state 每交易日重置），执行后请把字段删掉。
+    red = cfg.get('reduce_below')
+    if red is not None and datetime.now().strftime('%H%M') >= '1450' and price <= float(red):
+        tier = 'reduce_close'
+        if state_should_trigger(state, code, tier) and state_first_today(state, code, tier):
+            half = int(cfg.get('reduce_shares') or (int(cfg.get('shares') or 0) // 2))
+            msg = (f'🔻 {name} 收盘跌破减仓线！现价{price:.3f} ≤ {float(red):g}（收盘确认口径），'
+                   f'建议减仓 {half} 份；剩余继续守硬止损 {eff_sl}。')
+            send_feishu(msg, '🔻')
             state = state_mark(state, code, tier)
             return msg, state
 
@@ -505,6 +737,10 @@ def check_watched(code, name, market, cfg, state):
       「长期站在上方」= prev >= 触发位 且 现价仍 >= 触发位 → 无穿越 → 不推。
     极值口径与持仓统一走 resolve_extremes()（含防御校验 + 跨日守卫）。
     """
+    name = f'{name}({code})'   # 老大要求：预警信息一律带代码
+    # 2026-11-25：短线游资票标记，推送里一眼能认出不是主池标的
+    if cfg.get('pool_tag') == 'short_term':
+        name = f'[短线]{name}'
     trigger_price = cfg.get('entry_max')
     ideal_price  = cfg.get('entry_min')
     rmn          = cfg.get('ratio_min', 0)
@@ -574,7 +810,49 @@ def check_watched(code, name, market, cfg, state):
     _lbl_up = _price_label('up')
     _lbl_down = _price_label('down')
 
+    def _confirm_gate(cfg, data, price, day_low):
+        """YAML 声明的「确认条件」逐条硬校验（缺省不校验）。
+
+        背景：510880 的 condition 写的是「回踩 3.372-3.380 缩量企稳（当日不创新低且收阳）」，
+        但旧代码只校验 cross_down + 五档比，于是 11-24 一根放量阴线（最低 3.367 破区间、
+        量比 1.20、收 3.376 < 开盘 3.380）照样每 5 分钟推「建仓信号」。
+        治本是让代码真的去校验 condition 里写的每一项，而不是事后屏蔽重复。
+        """
+        missing = []
+        if cfg.get('confirm_bullish'):
+            # 2026-11-27 改：收阳在弱势盘口常「永远不满足」——510880 开 3.400 全天不涨回开盘，
+            # 卡了三天不触发。2 年回测：收阳单独加进来是负贡献（5 日 -0.03%、20 日 -0.14%，
+            # 上涨市 -0.20%），且它会与「price <= trigger」（现价须在触发位下方）互相打架。
+            # 改成「现价不能比开盘再跌 1% 以上」——保留「跌势中不接飞刀」的原意，放开"必须红盘"的死条件。
+            op = data.get('open')
+            if op is not None and price < op * 0.99:
+                missing.append(f"跌幅过深（现价 {price:.3f} < 开盘 {round(op,3)} × 0.99）")
+        vmax = cfg.get('confirm_vol_max')
+        if vmax is not None:
+            v = data.get('vol_ratio')
+            if v is None:
+                missing.append('量比数据缺失')
+            elif v > float(vmax):
+                missing.append(f'缩量（量比 {v:.2f} 需 ≤ {vmax}）')
+        floor = cfg.get('confirm_low_floor')
+        if floor is not None and day_low is not None and day_low < float(floor):
+            missing.append(f'不破区间下沿 {floor:g}（当日最低 {day_low:.3f}）')
+        above = cfg.get('confirm_above')
+        if above is not None and price < float(above):
+            missing.append(f'站上 {float(above):g}（现价 {price:.3f}）')
+        vmin = cfg.get('confirm_vol_min')
+        if vmin is not None:
+            v = data.get('vol_ratio')
+            if v is None:
+                missing.append('量比数据缺失')
+            elif v < float(vmin):
+                missing.append(f'放量（量比 {v:.2f} 需 ≥ {vmin}）')
+        return (not missing), missing
+
     def _emit(tier, msg):
+        rg = market_regime()
+        if rg and rg.get('state') == 'down':
+            msg += f"　⚠ 大盘20日 {rg['pct'] * 100:+.1f}%（跌市），建议半仓、缩短持有"
         send_feishu(msg, '✅')
         st = state_mark(state, code, tier)
         return msg, st
@@ -598,6 +876,10 @@ def check_watched(code, name, market, cfg, state):
     # reversal 型：反弹站回 entry_max（穿越语义：昨收在下方 → 今日上穿）
     if sig_type == 'reversal':
         if cross_up and ratio >= rmn:
+            ok, missing = _confirm_gate(cfg, data, price, day_low)
+            if not ok:
+                return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 已上穿{trigger_price:g}，'
+                        f'确认条件未满足：' + '、'.join(missing))
             tier = 'reversal'
             if state_should_trigger(state, code, tier):
                 msg = (f'✅ {name} 反弹确认！{_lbl_up}上穿{trigger_price:g}，'
@@ -620,6 +902,14 @@ def check_watched(code, name, market, cfg, state):
     #   追高，实际接货区是 24.50-25.00。
     #   判据：现价必须仍在触发位之下（= 现价真在接货区里），才允许出建仓指令。
     if cross_down and price <= trigger_price and ratio >= rmn:
+        # 接货区下沿：跌破 entry_min 说明「回踩」变成了「跌穿」，不是接货位
+        if ideal_price is not None and price < float(ideal_price):
+            return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 已跌破接货区下沿 '
+                    f'{float(ideal_price):g}，不触发建仓（等下一档或重新评估）')
+        ok, missing = _confirm_gate(cfg, data, price, day_low)
+        if not ok:
+            return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 已进入接货区，'
+                    f'确认条件未满足：' + '、'.join(missing))
         tier = 'pullback'
         if state_should_trigger(state, code, tier):
             msg = (f'✅ {name} 建仓信号！{_lbl_down}下穿{trigger_price:g}，'
@@ -631,8 +921,11 @@ def check_watched(code, name, market, cfg, state):
         return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 当日最低 {down_price:.3f} 曾下穿'
                 f'{trigger_price:g}，但现价已回到触发位上方（非有效接货位，不构成建仓触发）')
     if down_price < trigger_price:
-        return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 已在{trigger_price:g}下方'
-                f'（非今日下穿，不构成触发）')
+        if price > trigger_price:
+            return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 开盘即越过{trigger_price:g}'
+                    f'（今日最低 {down_price:.3f} 曾在其下方，现价已冲高）→ 未给接货机会')
+        return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 现价仍在{trigger_price:g}下方'
+                f'（此前已跌破，非今日下穿，不构成触发）')
     return f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 等待回调下穿{trigger_price:g}'
 
 
