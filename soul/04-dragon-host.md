@@ -129,3 +129,17 @@ curl -X PUT http://127.0.0.1:9090/proxies/一键代理 -d '{"name":"香港故转
 | PVE 操作前的网关检查 | `网管/SKILL.md` §0.5 |
 | 凭据存放 | `~/.hermes/netops/credentials.yaml` |
 | a-stock-data 使用 | `a-stock-data` skill |
+
+## IPv6 出网不通 / gai.conf IPv4 优先（2026-11-29 实测）
+
+- 本机(141) **IPv6 到公网不通**（`curl -6` 超时，`-4` 秒通）。Python `urllib` 默认先连 IPv6 → **挂死**，表现成"接口/API 不可用"。
+- 典型误判：iFinD(同花顺 `fuyao.aicubes.cn`) 被当成"凭据吊销"，实为 IPv6 卡死，凭据一直有效。iFinD 入口脚本 `/home/yu/.hermes/scripts/ths_quote.py`（灵爪经 SSH 调 141）。
+- **治本**：`/etc/gai.conf` 末尾加 `precedence ::ffff:0:0/96 100` → 全机 IPv4 优先（glibc getaddrinfo 生效，curl/urllib 全受益）。验证：`python3 -c "import socket;print([r[4][0] for r in socket.getaddrinfo('fuyao.aicubes.cn',443,proto=socket.IPPROTO_TCP)][:2])"` 应返回 IPv4。
+- sudo 密码：`~/.hermes/netops/credentials.yaml` → `devices.dragon-141.sudo_password`（**不是** `_verified` 那个，后者无效）。
+
+### 真因与修复（2026-11-29 深挖，补充上面）
+
+- **真因不是防火墙/honk/openclaw**：是运营商前缀轮换（`2408:823c`→`2408:823d`），141 上残留旧前缀 823c 的 deprecated/临时地址仍被当可用，内核默认选源选到 823c 死地址 → 包出去回不来 → 100% 丢包。铁证：显式用当前 823d 地址 ping 阿里DNS → 10ms 正常。
+- **修复**：① `ip -6 addr flush` 清旧地址 ② 重连 NM（`nmcli con down/up "有线连接 2"`）拿回 823d ③ `nmcli con mod "有线连接 2" ipv6.addr-gen-mode stable-privacy`（固定地址用稳定 IID）。**保留 `ipv6.ip6-privacy 2`（临时地址做默认出站源，护隐私，勿关）**——故障真因是旧前缀地址残留，不是临时地址本身。已持久化到 NM profile。
+- **IPv6 分流设计**（RouterOS 192.168.31.1 的 `/ipv6 firewall filter` forward 链）：按设备 MAC 白名单，每台只放行到 **cn6（国内v6段）**，境外 v6 一律 `reject icmp-admin-prohibited`（防泄露，境外走 IPv4 代理）。141 在名单内(dragon-141-usb/wifi) → **141 国内 v6 通、境外 v6 不通（设计如此）**。
+- 接口 `enx000ec67f1214`（USB网卡，MAC 00:0E:C6:7F:12:14），NM 连接名「有线连接 2」，IPv4 静态(192.168.31.141)，IPv4 网关=192.168.31.50(honk旁路由)。
