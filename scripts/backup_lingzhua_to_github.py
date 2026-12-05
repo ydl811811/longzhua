@@ -72,19 +72,19 @@ os.makedirs(WD + "/soul", exist_ok=True)
 os.makedirs(WD + "/skills", exist_ok=True)
 
 for sf in ["SOUL.md", "MEMORY.md", "USER.md", "AGENTS.md"]:
-    o, rc = ssh_run("cat /home/YDL/.openclaw/workspace/" + sf)
+    o, rc = ssh_run("cat /vol2/YDL/.openclaw/workspace/" + sf)
     if rc == 0 and o:
         open(WD + "/soul/" + sf, "wb").write(o)
         print("  OK: soul/" + sf + " (" + str(len(o)) + " bytes)")
     else:
         print("  WARN: soul/" + sf + " empty")
 
-o, rc = ssh_run("tar cf - --exclude=__pycache__ -C /home/YDL/.openclaw/workspace scripts/")
+o, rc = ssh_run("tar cf - --exclude=__pycache__ -C /vol2/YDL/.openclaw/workspace scripts/")
 if rc == 0 and o:
     subprocess.run(["tar", "xf", "-", "-C", WD], input=o, capture_output=True)
     print("  OK: scripts/ extracted")
 
-o, rc = ssh_run("tar cf - --exclude=__pycache__ --exclude=.git -C /home/YDL/.openclaw/workspace/skills lingzhua-short-term/")
+o, rc = ssh_run("tar cf - --exclude=__pycache__ --exclude=.git -C /vol2/YDL/.openclaw/workspace/skills lingzhua-short-term/")
 if rc == 0 and o:
     subprocess.run(["tar", "xf", "-", "-C", WD + "/skills"], input=o, capture_output=True)
     print("  OK: lingzhua-short-term extracted")
