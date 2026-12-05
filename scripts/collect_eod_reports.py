@@ -90,6 +90,13 @@ SOURCES = [
         "desc": "19:00 视频解读 → 持仓+候选专属策略",
     },
     {
+        "key": "sector_daily",
+        "label": "板块日频盯盘（进攻vs防御）",
+        "job_id": "sector_daily_watch.py",
+        "dedicated": "reports/sector_daily_{compact}.md",
+        "desc": "15:08 算力线+防御线 8 板块强度/量能/涨停对比 → 风险偏好档位",
+    },
+    {
         "key": "mainline",
         "label": "主线识别",
         "job_id": "ab35f2b2c37e",
