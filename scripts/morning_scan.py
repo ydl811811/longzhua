@@ -14,11 +14,15 @@ import hmac
 import hashlib
 import base64
 import time
+import sys
 import yaml
 from datetime import datetime
 from pathlib import Path
 
 from feishu_bot import load_feishu_creds
+
+# --dry / --no-send：只生成报告，不推飞书（2026-12-03 修复：原脚本不解析参数，--dry 仍会真发）
+DRY_RUN = ('--dry' in sys.argv) or ('--no-send' in sys.argv)
 
 # ============ 强制 IPv4 的 fetch（避免 IPv6 hang）============
 def fetch(url, headers=None, timeout=10, enc='gbk'):
@@ -1162,6 +1166,9 @@ def generate_report():
     print(f"\n✅ 报告已保存: {output_file}")
     
     # 7. 飞书推送
+    if DRY_RUN:
+        print("\n🧪 --dry: 已跳过飞书推送")
+        return report
     print("\n📤 推送飞书...")
     result = send_feishu(report)
     if result and result.get('code') == 0:
