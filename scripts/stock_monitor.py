@@ -112,6 +112,73 @@ def get_effective_stop_loss(cfg, tp_list):
 # ─── 大盘状态闸门（2026-11-27，回测结论：跌市里回踩 10 日转负）──────────────
 _REGIME_CACHE = os.path.expanduser("~/.hermes/cache/regime_cache.json")
 
+# 进攻/防御板块分组（与 sector_daily_watchlist.yaml 保持一致，2026-12-04 老大定调）
+_SECTOR_GROUPS = {
+    "defense": ["881145.TI", "881155.TI", "881105.TI", "881169.TI"],  # 电力/银行/煤炭/贵金属
+    "offense": ["886050.TI", "885887.TI", "885959.TI", "885362.TI"],  # 算力租赁/AIDC/PCB/云计算
+}
+
+
+def _sector_spread():
+    """防御组与进攻组的 5 交易日平均涨幅差（百分点）。
+
+    >0 = 防御跑赢 → 风险偏好收缩（risk_off）；<0 = 进攻跑赢 → risk_on。
+    走 hithink-finance index history-batch，一次拉 8 个指数近 15 个自然日，
+    由 market_regime() 的当日缓存兜住调用频率（每交易日只算一次）。
+    """
+    import csv, io, tempfile
+    end_ms = int(time.time() * 1000)
+    start_ms = end_ms - 15 * 86400000
+    codes = _SECTOR_GROUPS["defense"] + _SECTOR_GROUPS["offense"]
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as cf:
+        cf.write("\n".join(codes))
+        codes_file = cf.name
+    out_csv = codes_file + ".csv"
+    p = subprocess.run(
+        ["hithink-finance", "--source", "remote", "index", "history-batch",
+         "--codes-file", codes_file, "--start-ms", str(start_ms),
+         "--end-ms", str(end_ms), "--output", out_csv, "--file-format", "csv"],
+        capture_output=True, text=True, timeout=120)
+    if not os.path.exists(out_csv):
+        return None
+    closes = {}
+    with open(out_csv, encoding="utf-8") as f:
+        for line in f.read().splitlines()[1:]:
+            parts = line.split(",", 2)
+            if len(parts) < 3:
+                continue
+            code, _ts, blob = parts
+            blob = blob.strip()
+            if blob.startswith('"') and blob.endswith('"'):
+                blob = blob[1:-1].replace('""', '"')
+            try:
+                d = json.loads(blob)
+            except json.JSONDecodeError:
+                continue
+            rows = []
+            # history-batch 的 item 列可能是 JSON 数组或 {"item":[...]} 两种形态
+            items = d.get("item") if isinstance(d, dict) else d
+            if isinstance(items, dict):
+                items = [items]
+            for it in (items or []):
+                sub = it.get("item") if isinstance(it, dict) and "item" in it else [it]
+                for x in sub:
+                    if isinstance(x, dict) and x.get("close_price"):
+                        rows.append((x.get("date_ms") or 0, float(x["close_price"])))
+            rows.sort()
+            if len(rows) >= 6:
+                closes[code] = rows[-1][1] / rows[-6][1] - 1
+    os.unlink(codes_file)
+    if os.path.exists(out_csv):
+        os.unlink(out_csv)
+    rets = {}
+    for grp, gcodes in _SECTOR_GROUPS.items():
+        vals = [closes[c] for c in gcodes if c in closes]
+        if len(vals) < 3:
+            return None
+        rets[grp] = sum(vals) / len(vals)
+    return (rets["defense"] - rets["offense"]) * 100  # 百分点
+
 
 def market_regime():
     """上证 20 日涨幅 → {'pct','state','close','date'}，当日缓存。
@@ -146,8 +213,15 @@ def market_regime():
         if len(rows) < 21:
             return None
         pct = rows[-1][1] / rows[-21][1] - 1
+        spread = _sector_spread()
+        if spread is not None and spread > 2:
+            mode = "risk_off"
+        elif spread is not None and spread < -2:
+            mode = "risk_on"
+        else:
+            mode = "neutral"
         out = {"date": today, "pct": pct, "state": "up" if pct > 0 else "down",
-               "close": rows[-1][1]}
+               "close": rows[-1][1], "spread": spread, "mode": mode}
         json.dump(out, open(_REGIME_CACHE, "w"))
         return out
     except Exception:
@@ -774,6 +848,39 @@ def check_watched(code, name, market, cfg, state):
         return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 行情快照非今日'
                 f'（{quote_ts or "无时间戳"}），暂不评估穿越')
 
+    # ── 2026-12-04 新增：候选池「涨停 / V 型反包」事件线 ────────────────────
+    # 背景：000536 12-04 早盘破 3.52（作废）后 V 反涨停 3.97，全天零推送——
+    # 旧逻辑只有「回踩建仓」一条单向判定，作废后状态机闭嘴、TP 只对持仓生效、
+    # 涨停事件在情绪脚本里与监控主循环不通信。补两条事件线补上盲区。
+    # 事件型走「当日一次」去重（状态型语义，防 5 分钟轮询刷屏）；state 是
+    # main() 传进来的同一 dict，原地改保证末尾 state_save 落盘。
+    _today = datetime.now().strftime('%Y-%m-%d')
+    if state.get('date') != _today:
+        state['date'] = _today
+        state['triggered'] = {}
+    _fired = state['triggered'].get(code) or []
+
+    # 涨停线：主板/中小板 10%，创业板 30/科创板 68 20%（ST 票候选池不收，不设 5% 档）
+    _cap = 0.20 if code[:2] in ('30', '68') else 0.10
+    _limit_up = round(float(prev_f) * (1 + _cap), 2)
+    if price >= _limit_up - 1e-9 and 'limit_up' not in _fired:
+        state['triggered'].setdefault(code, []).append('limit_up')
+        send_feishu(f'🔴 {name} 涨停 {price:.2f}！候选池情绪激活——原参数若已作废，今日收盘后需重估入池', '🔴')
+        return f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 涨停预警已推（limit_up）'
+
+    # V 型反包线：当日最低曾破止损或 confirm_low_floor（= 原参数作废），
+    # 但现价已收回下沿/触发位上方 → 提醒「此票没死，明日重估」，不构成当日建仓指令。
+    _floor = cfg.get('confirm_low_floor')
+    _broke_sl = sl is not None and down_price <= float(sl)
+    _broke_floor = _floor is not None and day_low is not None and day_low < float(_floor)
+    _recover_ref = float(_floor) if _floor is not None else trigger_price
+    if (_broke_sl or _broke_floor) and price >= _recover_ref - 1e-9 and 'v_reversal' not in _fired:
+        state['triggered'].setdefault(code, []).append('v_reversal')
+        _what = '止损' if _broke_sl else f'下沿 {_floor:g}'
+        send_feishu(f'🔄 {name} V 型反包：当日最低 {down_price:.2f} 曾破{_what}，'
+                    f'现价 {price:.2f} 已收回（涨 {data["chg_pct"]:+.2f}%）——原参数当日作废，明日重估', '🔄')
+        return f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) V 型反包预警已推（v_reversal）'
+
     # watch 型：只观察不触发
     if sig_type == 'watch':
         return f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 观察中'
@@ -853,6 +960,9 @@ def check_watched(code, name, market, cfg, state):
         rg = market_regime()
         if rg and rg.get('state') == 'down':
             msg += f"　⚠ 大盘20日 {rg['pct'] * 100:+.1f}%（跌市），建议半仓、缩短持有"
+            if rg.get('mode') == 'risk_off':
+                msg += (f"；⚠ 避险模式：防御组5日超额 {rg['spread']:+.1f} 个点，"
+                        f"题材/动量票不追，只做防御线回踩")
         send_feishu(msg, '✅')
         st = state_mark(state, code, tier)
         return msg, st
