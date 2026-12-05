@@ -40,6 +40,19 @@ TRIGGER_MARK = '⚠️ 触发:'
 # 龙爪 app bot cli_a93559e471b8dbd2 在该群内，可直发）。webhook 通道仍留「股票提醒」群。
 EXTRA_TARGETS = ['oc_ca1a8378751f1d71ba8e370d8808b699']
 
+# 2026-11-30 老大要求：交易预警不再推本会话 DM，只留群留档。
+# 开关落在 alert_delivery.json（dm_enabled），改 true 即恢复 DM 投递，无需改代码。
+ALERT_CFG = HERMES_DIR / 'stock-portfolio' / 'alert_delivery.json'
+
+
+def dm_enabled() -> bool:
+    """DM 通道开关：读不到配置时默认关闭（宁可少发，不打扰）。"""
+    try:
+        cfg = json.loads(ALERT_CFG.read_text(encoding='utf-8'))
+        return bool(cfg.get('dm_enabled', False))
+    except Exception:
+        return False
+
 
 def _parse_env_file(path: Path) -> dict:
     """解析 .env（支持 export K=V / 引号 / 注释），不依赖外部包。"""
@@ -169,9 +182,10 @@ def main() -> int:
         print(text)
         return 0
     # 双会话落地：当前 DM（老大日常看的地方）+ 「闲聊免费」群（历史留档）
+    # 2026-11-30 起 DM 由 alert_delivery.json#dm_enabled 控制，当前关闭 → 只推群。
     targets = []
     dm_cid = get_home_chat_id()
-    if dm_cid:
+    if dm_cid and dm_enabled():
         targets.append(('DM', dm_cid))
     for cid in EXTRA_TARGETS:
         targets.append(('群', cid))
