@@ -11,6 +11,7 @@
        no_new_low_days:     连续 N 个交易日不跌破 low_anchor
        low_anchor:          低点锚（一般是加入观察时的前低）
        volume_ratio_min:    当日成交量 / 20 日均量 的下限（1.0 = 不缩量）
+       volume_ratio_max:    同上，上限（0.9 = 要求缩量回踩，用于 pullback 型观察票）
   4. 无 reactivate_rule 的历史观察票 → 默认规则（未创 20 日新低 + 站上 MA5 或 MA10）
   5. 全部规则满足 → READY，推飞书；部分满足 → NEAR，仅存档；都不满足 → NO，静默
   6. 结果写回 monitor_observed.yaml 的 last_scan 字段
@@ -280,13 +281,21 @@ def evaluate(entry, quote, klines):
                     "ok": ok,
                     "value": f"近{n}日最低 {min(window)}",
                 })
-        # 条件③：量能
+        # 条件③：量能（下限=放量启动；上限=缩量回踩，2026-11-30 加）
         if rule.get("volume_ratio_min"):
             need = float(rule["volume_ratio_min"])
             vr = metrics["vol_ratio_20d"] or 0
             checks.append({
                 "name": f"量比≥{need}",
                 "ok": vr >= need,
+                "value": f"{vr}",
+            })
+        if rule.get("volume_ratio_max"):
+            cap = float(rule["volume_ratio_max"])
+            vr = metrics["vol_ratio_20d"] or 0
+            checks.append({
+                "name": f"量比≤{cap}",
+                "ok": 0 < vr <= cap,
                 "value": f"{vr}",
             })
         mode = "custom"
