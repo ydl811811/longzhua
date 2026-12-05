@@ -33,6 +33,10 @@ import json
 import time
 import urllib.request
 import urllib.parse
+import socket as _socket
+# 本机(141)IPv6 到 fuyao 不通; Python urllib 默认优先连 IPv6 会挂死 -> 强制走 IPv4
+_orig_getaddrinfo = _socket.getaddrinfo
+_socket.getaddrinfo = lambda host, port, family=0, *a, **k: _orig_getaddrinfo(host, port, _socket.AF_INET, *a, **k)
 
 BASE = "https://fuyao.aicubes.cn"
 AUTH_FILE = "/home/yu/.hithink-finance/auth/production/auth.json"
