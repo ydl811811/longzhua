@@ -16,12 +16,17 @@ from email.utils import parsedate_to_datetime
 import datetime
 import re
 import sys
+from pathlib import Path
 
-# ====== 配置 ======
-IMAP_HOST = "imap.qq.com"
-IMAP_PORT = 993
-USER = "452512209@qq.com"
-PASSWORD = "[REDACTED]"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from env_loader import env_email_config  # noqa: E402
+
+# ====== 配置（凭据从 ~/.hermes/.env 读，源码零明文） ======
+_CFG = env_email_config()
+IMAP_HOST = _CFG["imap_host"]
+IMAP_PORT = int(_CFG["imap_port"])
+USER = _CFG["address"]
+PASSWORD = _CFG["password"]
 
 # 2年期限
 CUTOFF = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=730)
