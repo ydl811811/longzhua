@@ -38,7 +38,7 @@ STRATEGY_BY_STATUS = {
     'candidate': {'pending_buy'},
 }
 
-TP_STATUS = {'pending', 'done', 'cleared', 'cancelled', 'suspended'}
+TP_STATUS = {'pending', 'done', 'cleared', 'cancelled', 'suspended', 'not_executed_by_owner'}
 TP_ACTION = {'reduce_partial', 'clear_all'}
 
 ACTION_TYPE = {
