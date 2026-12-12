@@ -44,6 +44,7 @@ HOME = os.path.expanduser('~')
 POS_FILE      = os.path.expanduser('~/.hermes/stock-portfolio/monitor_positions.yaml')
 WATCH_FILE    = os.path.expanduser('~/.hermes/stock-portfolio/monitor_watched.yaml')
 OBSERVED_FILE = os.path.expanduser('~/.hermes/stock-portfolio/monitor_observed.yaml')  # 仅记录不主动预警
+HUIMAQIANG_FILE = os.path.expanduser('~/.hermes/stock-portfolio/huimaqiang_pool.yaml')  # 回马枪池（2026-12-09 老大定）
 BUY_FILE      = os.path.expanduser('~/.hermes/stock-portfolio/monitor_buy_signals.yaml')  # 可选
 STATE_FILE  = os.path.expanduser('~/.hermes/stock-portfolio/.stock_monitor_state.json')
 LOG_FILE    = os.path.expanduser('~/.hermes/cron/output/stock_monitor.txt')
@@ -270,7 +271,17 @@ def _feishu_sign():
 
 
 def send_feishu(text, emoji='🐉'):
-    """推送到飞书 home 群"""
+    """推送到飞书 home 群
+
+    干跑保护：设置环境变量 STOCK_MONITOR_DRY=1 时**只打印不真推**。
+    背景（2026-12-07）：为验证 513180 观察线做 6 情景干跑时，直接调 check_watched()
+    → _emit() → send_feishu()，**真的往飞书推了 3 条测试信号**
+    （513180 反弹确认 / 513180 V 型反包 / 159766 反弹确认）。
+    干跑必须用这个开关，否则「验证逻辑」会变成「骚扰老大 + 污染信号流」。
+    """
+    if os.environ.get('STOCK_MONITOR_DRY'):
+        print(f'[DRY-PUSH] {emoji} {text}')
+        return {'code': 0, 'dry': True}
     ts, sign = _feishu_sign()
     payload = {
         'timestamp': ts,
@@ -307,6 +318,16 @@ def state_load():
 
 
 def state_save(s):
+    """落盘「当日已触发」小账本。
+
+    干跑保护（2026-12-08）：STOCK_MONITOR_DRY=1 时**只打印不落盘**。
+    与 send_feishu 的 DRY 保护成对 —— 只保护推送不保护账本，干跑就会往真账本
+    记入「午休静态价跑出的假触发」，下午真实触发被去重吞掉（本次实测踩中）。
+    演习必须既不发消息、也不动账本，两者缺一不可。
+    """
+    if os.environ.get('STOCK_MONITOR_DRY'):
+        print(f'[DRY-STATE] 跳过写 {STATE_FILE}（干跑，不落盘）')
+        return
     os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
     with open(STATE_FILE, 'w') as f:
         json.dump(s, f, indent=2, ensure_ascii=False)
@@ -350,6 +371,319 @@ def state_mark(state, code, tier):
     return state
 
 
+def state_pending_clear(state, code):
+    """条件失效时清掉连续确认计数（否则计数会跨失效段累积，放行过早）。"""
+    pend = state.get('pending')
+    if isinstance(pend, dict):
+        pend.pop(code, None)
+
+
+def state_pending_gate(state, code, tier, rounds_needed):
+    """连续确认闸：条件需连续 N 轮成立才放行（治「单点快照抖动」）。
+
+    背景（2026-12-07 301348 蓝箭电子）：13:00:58 推了建仓信号（当日最低 20.480
+    下穿 20.5、五档比 2.64），13:05:57 现价 20.35 跌破「开盘 20.58 × 0.99 =
+    20.374」闸门，确认条件失效 —— 信号 5 分钟就自己否定自己，之后最低跌到
+    19.85。根因是 _confirm_gate 只做单点快照：价格在 20.374~20.500 这 0.6% 宽的
+    窗口里抖一下就能触发，而当时的真实盘口是板块 −2.88%、五档比随后掉到 0.68。
+
+    用法：YAML 写 confirm_rounds: 2 → 条件需连续 2 轮（每轮 = 一个 cron 周期，
+    5 分钟）都成立才推。默认 1 = 立即推，行为不变。
+
+    返回 (放行?, 提示文本)。
+    """
+    try:
+        n = int(rounds_needed or 1)
+    except (TypeError, ValueError):
+        n = 1
+    if n <= 1:
+        return True, ''
+    today = datetime.now().strftime('%Y-%m-%d')
+    if state.get('date') != today:
+        state['date'] = today
+        state['triggered'] = {}
+        state['pending'] = {}
+    pend = state.setdefault('pending', {})
+    cur = pend.get(code) or {}
+    # 连续性校验：上一轮必须在 ~7 分钟内（cron 5 分钟周期 + 容差），否则视为
+    # 中间断过（价格离开了接货区又回来），重新从 1 开始数。
+    now = datetime.now()
+    fresh = False
+    if cur.get('tier') == tier and cur.get('ts_epoch'):
+        try:
+            fresh = (now.timestamp() - float(cur['ts_epoch'])) <= 420
+        except (TypeError, ValueError):
+            fresh = False
+    cnt = (int(cur.get('rounds', 0)) + 1) if fresh else 1
+    if cnt >= n:
+        pend.pop(code, None)
+        return True, ''
+    pend[code] = {'tier': tier, 'rounds': cnt,
+                  'ts': now.strftime('%H:%M'), 'ts_epoch': now.timestamp()}
+    return False, f'连续确认中（{cnt}/{n} 轮，本轮不推，下一轮仍成立才发）'
+
+
+# ─── 批量取数层（2026-12-08 老大定：方案 D2 = 腾讯批量 + CLI 交叉校验 + 兜底）────
+#
+# 背景：原实现 fetch_stock() 每只票单独发一次 HTTP 请求，31 只 = 31 次请求 / 2.31s。
+# 实测腾讯 qt.gtimg.cn 支持逗号批量（q=sh603386,sz000536,...），一次 31 只
+# 响应 15,943 B、耗时 0.106s，**五档比与逐票逐位一致（max Δ = 0.00e+00）**。
+#
+# 设计约束（不能破坏的地方）：
+#   ① fetch_stock(code, market) 签名不变 —— 有外部脚本 import 本模块
+#      （skills/trading/position-exit-analysis/scripts/test_monitor_alert.py、
+#       skills/.archive/stock-portfolio-management/scripts/check_candidate_signal_gates.py、
+#       cache/scratch 下多个 verify_*.py），改了签名它们全挂。
+#   ② 主循环判定逻辑一行不改：五档比 / 量比 / 流通市值仍从腾讯 parts 取。
+#   ③ CLI 只做两件事：交叉校验（价格对不上就报警）+ 腾讯挂了时兜底。
+#
+# 取数顺序：腾讯批量 → (缓存未命中才) 单票请求 → CLI 批量 → (未命中才) CLI 单票
+
+# 模块级缓存：一轮监控周期内所有票共用，key = 裸代码
+_QUOTE_CACHE = {}      # {code: parts list}  腾讯 parts 数组
+_QUOTE_META = {}       # {code: (price, source)}  source: tencent_batch / tencent_single / cli
+_CLI_CACHE = {}        # {code: item dict}    CLI 快照 item
+_BATCH_STATS = {}      # 本轮批量取数统计（写进日志，便于审计）
+
+# hithink-finance 的绝对路径 —— crontab 的 PATH 只有 /usr/bin:/bin，
+# 裸名 'hithink-finance' 在 cron 里 FileNotFoundError（2026-12-08 实测确认）。
+_HITHINK_BIN = '/home/yu/.local/bin/hithink-finance'
+
+
+def _market_of(code):
+    """裸代码 → 市场前缀（sh/sz）。
+
+    台账里每个标的都有 market 字段，但 prefetch_quotes 的入参是纯 code 列表，
+    所以按代码段位推断兜底：6/5/9 开头或 688 → 沪，其余 → 深。
+    **与台账 market 字段可能不一致** —— 所以 prefetch_quotes 优先用传入的
+    market 元组，这个函数只是兜底。
+    """
+    c = str(code)
+    if c[:3] in ('600', '601', '603', '605', '688', '900', '605'):
+        return 'sh'
+    if c[0] in '569':
+        return 'sh'
+    return 'sz'
+
+
+def _tencent_batch(codes):
+    """腾讯逗号批量取数。返回 {code: parts}，只解析成功的才进字典。
+
+    注意腾讯响应格式：v_sh603386="1~名称~603386~现价~..."，parts[2] 是裸代码。
+    """
+    if not codes:
+        return {}
+    q = ','.join(codes)
+    try:
+        req = urllib.request.Request('http://qt.gtimg.cn/q=' + q,
+                                     headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read().decode('gbk', 'ignore')
+    except Exception as e:
+        _BATCH_STATS['tencent_batch_err'] = f'{type(e).__name__}: {e}'
+        return {}
+    out = {}
+    for seg in raw.split(';'):
+        if '="' not in seg:
+            continue
+        body = seg.split('="', 1)[1].rstrip('"')
+        parts = body.split('~')
+        # len(parts) > 49 是关键门槛：五档在 10-28，量比在 49，parts[50] 起还有
+        # 近 40 个未用字段（52 周高低等）。不足 49 视为残缺，丢弃走单票重取。
+        if len(parts) > 49:
+            out[parts[2]] = parts
+    return out
+
+
+def _cli_batch(codes, mk=None):
+    """CLI 批量取数（market / fund / index 三域）。返回 {code: item}。
+
+    三个坑（2026-12-08 实测）：
+      ① 必须带 .SH/.SZ 后缀，裸代码报 FUYAO_1002 Invalid parameter format。
+      ② market 域不含基金 → ETF 必须走 fund snapshot（参数是 --thscode 单数但可逗号分隔）。
+      ③ fund snapshot 的 data.total 返回 None —— 批量校验不能看 total，
+         只能数 len(item)。这跟「静默丢标的」是同一类坑，必须防。
+    """
+    if not codes:
+        return {}
+    mk = mk or {}
+    out = {}
+    stock_codes, fund_codes = [], []
+    for c in codes:
+        suf = 'SH' if mk.get(c, 'sz') == 'sh' else 'SZ'
+        ths = c if '.' in c else f'{c}.{suf}'
+        if c[0] in '015' or ths[:3] in ('159', '510', '511', '512', '513',
+                                        '515', '516', '517', '518', '560',
+                                        '561', '562', '563', '588'):
+            fund_codes.append(ths)
+        else:
+            stock_codes.append(ths)
+
+    def _run(args):
+        try:
+            p = subprocess.run([_HITHINK_BIN] + args + ['--format', 'json'],
+                               capture_output=True, text=True, timeout=30)
+            if p.returncode != 0:
+                return None
+            return json.loads(p.stdout)
+        except Exception as e:
+            _BATCH_STATS['cli_err'] = f'{type(e).__name__}: {e}'
+            return None
+
+    # market 域分批 10 只（服务端分页上限未知，10 已验证 total=items）
+    for i in range(0, len(stock_codes), 10):
+        d = _run(['market', 'snapshot', '--thscodes', ','.join(stock_codes[i:i + 10])])
+        if not d or not d.get('ok'):
+            continue
+        data = d.get('data') or {}
+        for it in data.get('item') or []:
+            c = (it.get('thscode') or '').split('.')[0]
+            if c:
+                out[c] = it
+    if fund_codes:
+        d = _run(['fund', 'snapshot', '--thscode', ','.join(fund_codes)])
+        if d and d.get('ok'):
+            for it in (d.get('data') or {}).get('item') or []:
+                c = (it.get('thscode') or '').split('.')[0]
+                if c:
+                    out[c] = it
+    return out
+
+
+def _parts_to_dict(parts):
+    """腾讯 parts → 标准 dict（字段名与原 fetch_stock 保持一致）。"""
+    try:
+        price = float(parts[3])
+        prev = float(parts[4])
+        op = float(parts[5])
+        high = float(parts[33])
+        low = float(parts[34])
+        chg_pct = (price / prev - 1) * 100 if prev else 0
+
+        buy_vols = [int(parts[i]) for i in [10, 12, 14, 16, 18]]
+        sell_vols = [int(parts[i]) for i in [20, 22, 24, 26, 28]]
+        total_buy = sum(buy_vols)
+        total_sell = sum(sell_vols)
+        ratio = total_buy / total_sell if total_sell > 0 else (10.0 if total_buy > 0 else 0)
+        if ratio > 100:
+            ratio = 0  # 视为废数据
+
+        return {
+            'price': price, 'prev': prev, 'open': op,
+            'high': high, 'low': low, 'chg_pct': chg_pct,
+            'volume': int(parts[6]) if len(parts) > 6 else 0,
+            'ratio': ratio,
+            'vol_ratio': float(parts[49]) if len(parts) > 49 and parts[49] else None,
+            # 流通市值（元）—— 腾讯 parts[44] 单位是「亿元」。资金闸用它做归一化，
+            # 否则小票 1761 万和大票 3.5 亿没法比（2026-12-07 脑机四票实测差 20 倍）。
+            'float_mcap': (float(parts[44]) * 1e8
+                           if len(parts) > 44 and parts[44] not in ('', None) else None),
+            'buy_vols': buy_vols, 'sell_vols': sell_vols,
+            # 行情快照时间戳 YYYYMMDDHHMMSS（parts[30]）——用于判定 high/low
+            # 属于哪一天，避免盘前拿到上一交易日残留极值。
+            'quote_ts': parts[30] if len(parts) > 30 else '',
+        }
+    except (ValueError, IndexError) as e:
+        return {'err': f'parse: {e}'}
+
+
+def prefetch_quotes(codes):
+    """预取一轮所有票的行情：腾讯批量为主，CLI 批量做交叉校验 + 兜底。
+
+    调用时机：主循环开始时一次，跑完所有 code。之后 fetch_stock 直接查缓存。
+
+    入参可以是纯 code 列表，或 (code, market) 元组列表 —— **优先用元组里的
+    market**，因为代码段位推断对 688/900 等特殊段位不可靠，而台账里 market
+    字段是权威的。
+    """
+    pairs = []
+    for x in codes:
+        if isinstance(x, (tuple, list)) and len(x) >= 2:
+            pairs.append((str(x[0]), str(x[1] or 'sz')))
+        else:
+            pairs.append((str(x), _market_of(x)))
+    pairs = [(c, m) for c, m in pairs if c]
+    codes = [c for c, _ in pairs]
+    mk = dict(pairs)
+    if not codes:
+        return
+    t0 = time.time()
+    _QUOTE_CACHE.clear()
+    _CLI_CACHE.clear()
+    _BATCH_STATS.clear()
+
+    # 腾讯批量 —— 必须带 sh/sz 前缀，_tencent_batch 只做拼接不负责加前缀。
+    # 裸代码（如 '603386'）拼出来腾讯不认，响应里那一只直接消失（静默少一只）。
+    tx_q = [('sh' if mk.get(c, 'sz') == 'sh' else 'sz') + c for c in codes]
+    tx = _tencent_batch(tx_q)
+    t_tx = time.time() - t0
+    _QUOTE_CACHE.update(tx)
+    _BATCH_STATS['tencent_batch'] = f'{len(tx)}/{len(codes)} {t_tx:.2f}s'
+
+    # CLI 批量（交叉校验 + 兜底）
+    t1 = time.time()
+    cli = _cli_batch(codes, mk)
+    _CLI_CACHE.update(cli)
+    _BATCH_STATS['cli_batch'] = f'{len(cli)}/{len(codes)} {time.time() - t1:.2f}s'
+
+    # 交叉校验：两源价格不一致要记下来（不静默用错数据）
+    diffs = []
+    for c in codes:
+        p_tx = tx.get(c)
+        p_cli = cli.get(c)
+        if not p_tx or not p_cli:
+            continue
+        try:
+            a = float(p_tx[3]); b = float(p_cli.get('last_price') or 0)
+        except (ValueError, IndexError):
+            continue
+        if a and b and abs(a - b) / max(a, b) > 0.005:   # 0.5% 阈值
+            diffs.append(f'{c}: 腾讯{a} vs CLI{b}')
+    _BATCH_STATS['cross_check_diff'] = diffs or '无'
+
+    # CLI 兜底：腾讯没取到的，用 CLI 的价格字段顶上（无五档 → ratio=0）
+    for c in codes:
+        if c in _QUOTE_CACHE or c not in _CLI_CACHE:
+            continue
+        it = _CLI_CACHE[c]
+        try:
+            price = float(it.get('last_price'))
+        except (TypeError, ValueError):
+            continue
+        prev = it.get('prev_price') or price
+        _QUOTE_CACHE[c] = ['0', 'cli', c, str(price), str(prev),
+                           str(it.get('open_price') or price),
+                           str(it.get('volume') or 0)]
+        # CLI 没有五档/量比/流通市值 → 显式标记，走 _parts_to_dict 的缺省路径
+        _QUOTE_CACHE[c] = _cli_item_to_parts(it)
+        _BATCH_STATS.setdefault('cli_fallback', []).append(c)
+
+
+def _cli_item_to_parts(it):
+    """CLI item → 伪 parts（只填能拿到的字段，五档/量比/流通市值留空）。
+
+    ratio 走 parts_to_dict 时会是 0 —— 与 hithink_fallback 的既有降级语义一致：
+    「五档比缺失 → ratio=0。建仓信号（需要 ratio_min 确认）不会触发，
+    止损/止盈/预警照常按价格判定。」宁可漏一次建仓提示，也不误发。
+    """
+    def g(k, d=''):
+        v = it.get(k)
+        return str(v) if v is not None else d
+    parts = ['0', 'cli', g('thscode'), g('last_price'), g('prev_price'),
+             g('open_price'), g('volume')]
+    parts += [''] * 3            # 7,8,9
+    parts += ['0'] * 19          # 10-28 五档
+    parts += [g('quote_ts'), ''] # 29,30
+    parts += [''] * 2            # 31,32
+    parts += [g('high_price'), g('low_price')]   # 33,34
+    parts += [''] * 9            # 35-43
+    parts += [g('float_mcap_yi')] # 44
+    parts += [''] * 4            # 45-48
+    parts += [g('vol_ratio')]    # 49
+    parts += [''] * 40           # 50-89 补齐长度
+    return parts
+
+
 # ─── 数据抓取（腾讯 qt.gtimg.cn，失败时同花顺兜底）────────────────────────
 def hithink_fallback(code, market='sz'):
     """腾讯不可用时的价格兜底（同花顺快照）。
@@ -365,7 +699,7 @@ def hithink_fallback(code, market='sz'):
     for args in (['market', 'snapshot', '--thscodes', ths],
                  ['fund', 'snapshot', '--thscode', ths]):
         try:
-            p = subprocess.run(['hithink-finance'] + args + ['--format', 'json'],
+            p = subprocess.run([_HITHINK_BIN] + args + ['--format', 'json'],
                                capture_output=True, text=True, timeout=15)
             item = (json.loads(p.stdout).get('data') or {}).get('item') or []
             if item and item[0].get('last_price'):
@@ -392,7 +726,22 @@ def hithink_fallback(code, market='sz'):
 
 
 def fetch_stock(code, market='sz'):
-    """返回 dict: price, prev_close, open, high, low, change_pct, volume, ratio(五档比)"""
+    """返回 dict: price, prev_close, open, high, low, change_pct, volume, ratio(五档比)
+
+    2026-12-08 改造（方案 D2）：先查 prefetch_quotes() 填好的模块级缓存，
+    命中直接返回；未命中才发单票请求（保持原行为，签名也不变 —— 有外部脚本
+    import 本模块）。腾讯整体挂了才走 hithink_fallback。
+    """
+    code = str(code)
+    # ① 批量缓存命中 → 直接用
+    cached = _QUOTE_CACHE.get(code)
+    if cached:
+        d = _parts_to_dict(cached)
+        if 'err' not in d:
+            _QUOTE_META[code] = ('cli' if len(cached) > 1 and cached[1] == 'cli'
+                                  else 'tencent_batch', d['price'])
+            return d
+    # ② 缓存未命中 → 单票请求（成功后写回缓存）
     prefix = 'sh' if market == 'sh' else 'sz'
     try:
         url = f'https://qt.gtimg.cn/q={prefix}{code}'
@@ -430,12 +779,18 @@ def fetch_stock(code, market='sz'):
         if ratio > 100:
             ratio = 0  # 视为废数据
 
+        _QUOTE_CACHE[code] = parts
+        _QUOTE_META[code] = ('tencent_single', price)
         return {
             'price': price, 'prev': prev, 'open': op,
             'high': high, 'low': low, 'chg_pct': chg_pct,
             'volume': int(parts[6]) if len(parts) > 6 else 0,
             'ratio': ratio,
             'vol_ratio': float(parts[49]) if len(parts) > 49 and parts[49] else None,
+            # 流通市值（元）—— 腾讯 parts[44] 单位是「亿元」。资金闸用它做归一化，
+            # 否则小票 1761 万和大票 3.5 亿没法比（2026-12-07 脑机四票实测差 20 倍）。
+            'float_mcap': (float(parts[44]) * 1e8
+                           if len(parts) > 44 and parts[44] not in ('', None) else None),
             'buy_vols': buy_vols, 'sell_vols': sell_vols,
             # 行情快照时间戳 YYYYMMDDHHMMSS（parts[30]）——用于判定 high/low
             # 属于哪一天，避免盘前拿到上一交易日残留极值。
@@ -484,6 +839,469 @@ def resolve_extremes(data):
 # ─── ATR14（止损缓冲带用）────────────────────────────────────────────────
 _ATR_CACHE_FILE = os.path.expanduser('~/.hermes/cache/atr14_cache.json')
 
+# ─── 板块排名闸（2026-12-07 老大定：东信和平 002017 建仓需板块同步转强）────────
+#
+# 背景：buy_timing_check.py 的「闸 2 · 板块强度」用 hithink-finance 拉全市场 480 个板块，
+# 但那个脚本是 no_agent cron 且板块缓存 sectors_{date}.json 在拉取失败时会写成空 dict，
+# 导致闸 2 静默失效（2026-12-07 实测：缓存 0 个板块 → 报告全「❓ 无匹配」）。
+# 本函数把「板块排名」做成监控脚本的通用闸，避免依赖那个易失的 cron 缓存。
+#
+# 数据源：hithink-finance index snapshot（批量 100 可用；实测 history-batch 批量 >2 静默返回空，
+#         所以只走 snapshot 实时口径）。当日缓存 JSON，跨日自动重取。
+#
+# 口径说明：snapshot 返回的是**实时**涨幅（盘中 = 当日实时，昨晚 = 上一交易日收盘）。
+#         「昨日排名」需用 index history-batch，但批量上限 2，全市场 480 只不现实；
+#         故本闸统一用**实时排名**，与盘中决策一致，YAML 字段名 sector_rank_max 即此口径。
+_SECTOR_RANK_CACHE = os.path.expanduser('~/.hermes/cache/sector_rank_cache.json')
+# 板块排名缓存有效期（分钟）。**不能按日缓存**：2026-12-07 实测 10:15 快照里半导体
+# +0.02%/243，到 14:13 实际已 −2.88%/444 —— 盘中板块排名会翻天覆地，用早盘数据
+# 做闸门判断等于没设闸。10 分钟 = cron 两个周期刷新一次，兼顾准确与调用开销。
+_SECTOR_RANK_TTL_MIN = 10
+
+
+def _sector_rank_snapshot():
+    """全市场板块实时涨幅排名 → {板块名: (涨幅%, 排名, 总数)}。当日缓存。
+
+    返回 None 表示取不到（调用方按「无法校验」处理，不静默放行也不误杀）。
+    """
+    today = datetime.now().strftime('%Y%m%d')
+    try:
+        with open(_SECTOR_RANK_CACHE) as f:
+            c = json.load(f)
+        fresh = False
+        if c.get('date') == today and c.get('ranked') and c.get('ts_epoch'):
+            try:
+                age_min = (time.time() - float(c['ts_epoch'])) / 60.0
+                fresh = age_min < _SECTOR_RANK_TTL_MIN
+            except (TypeError, ValueError):
+                fresh = False
+        if fresh:
+            return c['ranked']
+    except Exception:
+        pass
+
+    def _sh(cmd, timeout=90):
+        try:
+            p = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+            return json.loads(p.stdout)
+        except Exception:
+            return None
+
+    items = []
+    for tag in ('industry', 'cn_concept'):
+        d = _sh(f'hithink-finance index catalog --tag {tag} --format json')
+        if not d:
+            continue
+        got = d.get('data', {}).get('item') or []
+        if tag == 'industry':
+            got = [x for x in got if x.get('thscode', '').startswith('881')]
+        items += got
+    if not items:
+        return None
+
+    codes = [x['thscode'] for x in items]
+    name_of = {x['thscode']: x.get('name', x['thscode']) for x in items}
+    chg = {}
+    for i in range(0, len(codes), 100):
+        batch = codes[i:i + 100]
+        d = _sh(f"hithink-finance index snapshot --thscodes {','.join(batch)} --format json")
+        for it in (d or {}).get('data', {}).get('item', []) or []:
+            chg[it.get('thscode')] = it.get('price_change_ratio_pct') or 0
+    if not chg:
+        return None
+
+    ranked_list = sorted(((name_of.get(c, c), v) for c, v in chg.items()), key=lambda x: -x[1])
+    total = len(ranked_list)
+    out = {n: {'chg': round(v, 2), 'rank': i + 1, 'total': total}
+           for i, (n, v) in enumerate(ranked_list)}
+    try:
+        os.makedirs(os.path.dirname(_SECTOR_RANK_CACHE), exist_ok=True)
+        with open(_SECTOR_RANK_CACHE, 'w') as f:
+            json.dump({'date': today, 'ts_epoch': time.time(), 'ranked': out}, f)
+    except Exception:
+        pass
+    return out
+
+
+def sector_rank_gate(cfg, sectors):
+    """板块排名闸：候选票所属板块必须在全市场排名前 N%（默认 20%）。
+
+    YAML 声明方式（缺省不校验，与其他 confirm_* 字段一致）：
+        sectors: [量子科技, 信创]      # 已有字段，复用
+        sector_rank_max: 0.20          # 前 20% 达标；也接受整数 96 表示「前 96 名」
+        sector_rank_scope: any|all     # 任一板块达标（默认 any）还是全部达标
+
+    返回 (ok, missing, detail)：
+        ok=False → 不建仓；missing 列出未达标板块；detail 是给老大的可读说明。
+    """
+    max_pct = cfg.get('sector_rank_max')
+    if max_pct is None or not sectors:
+        return True, [], ''
+    scope = str(cfg.get('sector_rank_scope', 'any')).lower()
+
+    ranked = _sector_rank_snapshot()
+    if not ranked:
+        # 取不到板块数据 → 不放行也不误杀：按「无法校验」拦下并明说，避免静默放行
+        return False, ['板块排名数据取不到（hithink-finance 异常），本轮不校验板块闸'], ''
+
+    # 目标百分比 → 名次数。整数视为「前 N 名」，小数视为「前 N%」
+    try:
+        mv = float(max_pct)
+    except (TypeError, ValueError):
+        return True, [], ''
+    limit = int(mv) if mv >= 1 else max(1, int(round(ranked[list(ranked)[0]]['total'] * mv)))
+
+    checks = []
+    for s in sectors:
+        # 匹配优先级：**精确同名 > 前缀/包含**，且多个候选里取**排名最靠前**的。
+        #
+        # ⚠️ 2026-12-07 修：原逻辑取「名称最短」的匹配。旅游 ETF 的 sectors 写 ['旅游','消费']，
+        # 而全市场有「旅游及酒店」(+2.21%, 4/480, 过闸) 和「旅游概念」(+0.12%, 137/480, 不过闸) 两个板块，
+        # 「旅游概念」4 字比「旅游及酒店」5 字短 → 旧逻辑选到不过闸的那个，闸门判否但理由是错的。
+        # 现在：精确同名优先；同名多个时取排名最好的（与 scope=any 的语义一致 —— 只要有一个强板块就不该否掉）。
+        exact = [(n, v) for n, v in ranked.items() if n == s]
+        if exact:
+            hits = exact
+        else:
+            hits = [(n, v) for n, v in ranked.items() if s in n or n in s]
+        if hits:
+            n, v = min(hits, key=lambda kv: kv[1]['rank'])
+            checks.append({'want': s, 'name': n, 'chg': v['chg'],
+                           'rank': v['rank'], 'total': v['total'], 'ok': v['rank'] <= limit})
+        else:
+            checks.append({'want': s, 'name': None, 'chg': None, 'rank': None,
+                           'total': None, 'ok': False})
+
+    passed = [c for c in checks if c['ok']]
+    ok = (len(passed) > 0) if scope == 'any' else (len(passed) == len(checks))
+    detail = '；'.join(
+        (f"{c['name'] or c['want']} {c['chg']:+.2f}% 排名 {c['rank']}/{c['total']}"
+         if c['rank'] else f"{c['want']} 未匹配到板块")
+        for c in checks)
+    missing = []
+    if not ok:
+        for c in checks:
+            if not c['ok']:
+                if c['rank']:
+                    over = c['rank'] - limit
+                    need = f"，还需超过 {over} 个板块" if over > 0 else ''
+                    missing.append(f"板块 {c['name']} {c['chg']:+.2f}% 排名 {c['rank']}/{c['total']}，"
+                                   f"未进前 {limit} 名{need}")
+                else:
+                    missing.append(f"板块 {c['want']} 未匹配到")
+    return ok, missing, detail
+
+
+# ─── 主力资金流闸（2026-12-07 新增）────────────────────────────────────────
+# 老大定的判据优先级：**资金第一，板块第二**。
+#
+# 依据（2026-12-07 收盘实测，四只脑机接口票同日涨停）：
+#   名称        代码      涨幅    主力净流入   占流通   20日主力累计
+#   岩山科技  002195  +10.04%    3.54 亿   1.11%      +5070 万
+#   澳洋健康  002172  +10.07%    1.66 亿   4.50%       +982 万
+#   麒盛科技  603610   +9.99%   1761 万   0.50%      -1067 万   ← 假涨停
+#   创新医疗  002173  +10.01%    4.08 亿   5.62%     +4.76 亿
+# 它们全在「脑机接口 −0.64% 146/480」这一个板块里 —— 板块排名零区分度，
+# 而资金强度差 20 倍。603610 封单衰减 59%、炸板 3 次、20 日主力净流出，
+# 是散户抬起来的假板；回落即情绪撤离，下面没有承接盘。
+#
+# 数据源：东财 push2his 日线资金流（klines 字段：日期, 主力净, 小单, 中单, 大单, 超大单）。
+# 该接口会限流 —— 连续请求约 4 次后断连，故必须「缓存 + 请求间隔 + 重试」。
+_FLOW_CACHE = os.path.expanduser('~/.hermes/cache/flow_cache.json')
+# 盘中主力净流入是实时变化的，不能按日缓存。10 分钟 = cron 两个周期刷新一次。
+_FLOW_TTL_MIN = 10
+# 两次请求之间的间隔（秒）。实测 1.5s 可稳定，1s 以下会触发限流。
+_FLOW_API_DELAY = 0.5      # 同花顺无限流，只做礼貌间隔（东财时代是 1.5s）
+
+
+def _secid(code, market):
+    """东财 secid：沪市前缀 1，深市前缀 0。"""
+    return f"{'1' if str(market).lower() == 'sh' else '0'}.{code}"
+
+
+# ── 同花顺个股资金流（网页版后端，裸请求可用，无需 cookie / 登录）──────────
+# 实测 2026-12-07 15:5x：候选池 6/6 短线票全部取到；与东财口径同向，
+# 603610 +1696.8 万 vs 东财 +1761.0 万（-3.6%）、000536 +11001.6 万 vs +9405.2 万（+17%）。
+# 东财 push2his 是 IP 级限流且至今（15:53）仍全挂，故**当日主力改走同花顺**。
+_THS_FUNDS_URL = 'https://stockpage.10jqka.com.cn/stock_page/api/v1/stockpage/funds/'
+_THS_MARKET_ID = {'sh': '17', 'sz': '33'}
+# 同花顺只给当日、无历史日线（funds/history、funds/trend、?period=20 全部 404 / 被忽略）。
+# 20 日累计：东财可用就优先用东财，东财挂了用本地逐日累积（每天成功取数即落一行，
+# 攒够 20 个交易日自动启用 20 日判据；不足则只校验当日并在文案里标注进度）。
+_FLOW_HIST = os.path.expanduser('~/.hermes/cache/flow_history.json')
+_EM_DEAD = False   # 东财本轮已确认不可用 → 不再逐只重试（否则 6 只白等 6s×6）
+
+
+def _ths_flow_day(code, market):
+    """同花顺当日主力净流入（元）= 大单净 + 超大单净；取不到返回 None。"""
+    mk = _THS_MARKET_ID.get(str(market).lower(), '33')
+    url = f'{_THS_FUNDS_URL}?code={code}&marketId={mk}'
+    req = urllib.request.Request(url, headers={
+        'User-Agent': ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                       'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'),
+        'Referer': f'https://stockpage.10jqka.com.cn/{code}/',
+    })
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=12) as r:
+                d = json.loads(r.read().decode('utf-8', 'ignore'))
+            lof = ((d.get('data') or {}).get('fundsData') or {}).get('largeOrderFlow') or {}
+            big, mass = lof.get('big_capital_net_inflow'), lof.get('mass_capital_net_inflow')
+            if big is None or mass is None:
+                return None
+            return float(big) + float(mass)
+        except Exception:
+            time.sleep(1.5 * (attempt + 1))
+    return None
+
+
+def _em_flow_kline(code, market):
+    """东财日线资金流 → (今日主力净流入, 近20日累计)；取不到返回 None。
+
+    主力 = 大单 + 超大单（东财口径）。当前 IP 被限流，保留作 20 日累计的首选源。
+    """
+    url = (f'https://push2his.eastmoney.com/api/qt/stock/fflow/kline/get'
+           f'?lmt=0&klt=101&secid={_secid(code, market)}'
+           f'&fields1=f1,f2,f3,f7&fields2=f51,f52,f53,f54,f55,f56')
+    req = urllib.request.Request(url, headers={
+        'User-Agent': ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                       'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'),
+        'Referer': 'https://quote.eastmoney.com/',
+    })
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=12) as r:
+                d = json.loads(r.read().decode('utf-8', 'ignore'))
+            kl = (d.get('data') or {}).get('klines') or []
+            if not kl:
+                return None
+            today_main = float(kl[-1].split(',')[1])
+            d20 = sum(float(x.split(',')[1]) for x in kl[-20:])
+            return today_main, d20
+        except Exception:
+            time.sleep(2 * (attempt + 1))
+    return None
+
+
+def _hist_load():
+    try:
+        with open(_FLOW_HIST) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _hist_record(code, day, today):
+    """把当日主力净流入落进本地历史（同一天重复写覆盖），只留最近 40 天。"""
+    h = _hist_load()
+    ent = h.get(str(code))
+    if not isinstance(ent, dict):
+        ent = {}
+    ent[today] = day
+    if len(ent) > 40:
+        for k in sorted(ent)[:-40]:
+            ent.pop(k, None)
+    h[str(code)] = ent
+    try:
+        os.makedirs(os.path.dirname(_FLOW_HIST), exist_ok=True)
+        with open(_FLOW_HIST, 'w') as f:
+            json.dump(h, f)
+    except Exception:
+        pass
+
+
+def _hist_20d(code):
+    """本地历史近 20 个交易日累计 → (累计值, 实际天数)；不足 20 天累计值返回 None。"""
+    ent = _hist_load().get(str(code))
+    if not isinstance(ent, dict) or not ent:
+        return None, 0
+    days = sorted(ent)[-20:]
+    try:
+        s = sum(float(ent[k]) for k in days)
+    except (TypeError, ValueError):
+        return None, 0
+    return (s if len(days) >= 20 else None), len(days)
+
+
+def _flow_one(code, market):
+    """单只票资金流 → dict(day, d20, d20_n, day_src, d20_src)；全取不到返回 None。
+
+    day  : 当日主力净流入（元）—— 同花顺优先（东财限流期仍可交叉兜底）
+    d20  : 近 20 日累计（元）—— 东财优先，东财挂了用本地历史
+    d20_n: 本地历史已攒天数（<20 表示 20 日判据暂不可用）
+    """
+    global _EM_DEAD
+    day = _ths_flow_day(code, market)
+    day_src = 'ths' if day is not None else None
+
+    em_d20 = None
+    if not _EM_DEAD:
+        em = _em_flow_kline(code, market)
+        if em:
+            em_d20 = em[1]
+            if day is None:
+                day, day_src = em[0], 'em'
+        else:
+            # 东财整条路径已挂，本轮不再逐只重试
+            _EM_DEAD = True
+
+    if day is None:
+        return None
+
+    today = datetime.now().strftime('%Y%m%d')
+    _hist_record(code, day, today)
+
+    d20, d20_src, d20_n = None, None, 0
+    if em_d20 is not None:
+        d20, d20_src, d20_n = em_d20, 'em', 20
+    else:
+        h20, n = _hist_20d(code)
+        d20_n = n
+        if h20 is not None:
+            d20, d20_src = h20, 'hist'
+    return {'day': day, 'd20': d20, 'd20_n': d20_n,
+            'day_src': day_src, 'd20_src': d20_src}
+
+
+def _flow_snapshot(codes):
+    """批量取资金流（带 10 分钟缓存）→ {code: {'day': 元, 'd20': 元, 'ts_epoch': float}}。
+
+    取不到的 code 不出现在返回字典里（调用方按「无法校验」处理）。
+    """
+    today = datetime.now().strftime('%Y%m%d')
+    try:
+        with open(_FLOW_CACHE) as f:
+            cache = json.load(f)
+    except Exception:
+        cache = {}
+    if not isinstance(cache, dict):
+        cache = {}
+    items = cache.get('items')
+    if not isinstance(items, dict):
+        items = {}
+    # 注意：**不再按 date 清空缓存**。东财 push2his 会 IP 级限流（实测连续请求
+    # 十几次后 RemoteDisconnected，几十分钟才恢复）。若按日清空，限流期间所有票
+    # 都取不到 → 全线拦下 → cron 刷「数据取不到」。保留旧条目做兜底，
+    # 用 stale 标记 + 文案注明快照日期，让「宁缺勿滥」不至于变成「全线瘫痪」。
+    cache = {'items': items}
+
+    now = time.time()
+    out, need = {}, []
+    for code, market in codes:
+        c = items.get(str(code))
+        try:
+            same_day = isinstance(c, dict) and c.get('date') == today
+            fresh = same_day and (now - float(c['ts_epoch'])) / 60.0 < _FLOW_TTL_MIN
+        except (TypeError, ValueError, KeyError):
+            fresh = False
+        if fresh:
+            out[str(code)] = c
+        else:
+            need.append((code, market))
+
+    dead = False
+    fails = 0
+    global _EM_DEAD
+    _EM_DEAD = False          # 每轮重置东财断路器
+    for code, market in need:
+        r = None if dead else _flow_one(code, market)
+        if r:
+            fails = 0
+            c = {'day': r['day'], 'd20': r['d20'], 'd20_n': r['d20_n'],
+                 'day_src': r['day_src'], 'd20_src': r['d20_src'],
+                 'ts_epoch': now, 'date': today, 'stale': False}
+            items[str(code)] = c
+            out[str(code)] = c
+        else:
+            fails += 1
+            # 连续 2 只失败 = 数据源整体不可用，不是单只票的问题。
+            # 剩下的一次请求都不发，直接用旧缓存，否则 6 只票会白等。
+            if fails >= 2:
+                dead = True
+            old = items.get(str(code))
+            if isinstance(old, dict) and old.get('day') is not None:
+                old = dict(old)
+                old['stale'] = True
+                out[str(code)] = old
+        if not dead:
+            time.sleep(_FLOW_API_DELAY)
+
+    try:
+        os.makedirs(os.path.dirname(_FLOW_CACHE), exist_ok=True)
+        with open(_FLOW_CACHE, 'w') as f:
+            json.dump(cache, f)
+    except Exception:
+        pass
+    return out
+
+
+def flow_gate(cfg, code, market, float_mcap=None):
+    """主力资金闸：情绪票/短线票建仓前必须过。
+
+    YAML 声明（缺省不校验，与其他 confirm_* 一致）：
+        flow_gate: true
+        flow_day_min: -0.5    # 当日主力净流入 / 流通市值 的百分比下限
+                              #   默认 -0.5 = 允许小幅流出（回踩日正常），
+                              #   但拒绝「大幅出货」。设 0 则要求当日必须净流入。
+        flow_20d_min: 0       # 近 20 日主力累计净流入下限（万元）
+                              #   默认 0 = 必须是净流入，拒绝「主力边拉边撤」
+
+    为什么两条都要：当日净流入是「今天有没有人接」，20 日累计是「这波是谁抬的」。
+    603610 当日 +1761 万但 20 日 -1067 万 —— 单看当日会误判为「资金进场」。
+
+    返回 (ok, missing, detail)：
+        ok=False → 不建仓；missing 是可读的不达标原因；detail 是达标时的数据摘要。
+    """
+    if not cfg.get('flow_gate'):
+        return True, [], ''
+
+    snap = _flow_snapshot([(code, market)])
+    c = snap.get(str(code))
+    if not c:
+        # 取不到 → 拦下并明说，不静默放行（与板块闸同策略：宁可少建一次仓，不可无闸建仓）
+        return False, ['主力资金数据取不到（同花顺/东财均异常），本轮不建仓'], ''
+
+    day = c['day']
+    d20 = c.get('d20')
+    d20_n = int(c.get('d20_n') or 0)
+    try:
+        day_min_pct = float(cfg.get('flow_day_min', -0.5))
+    except (TypeError, ValueError):
+        day_min_pct = -0.5
+    try:
+        d20_min = float(cfg.get('flow_20d_min', 0)) * 1e4
+    except (TypeError, ValueError):
+        d20_min = 0.0
+
+    missing = []
+    day_pct = None
+    if float_mcap:
+        day_pct = day / float_mcap * 100
+        if day_pct < day_min_pct:
+            missing.append(f'当日主力净流出 {day / 1e4:.0f} 万（占流通 {day_pct:.2f}%，'
+                           f'需 ≥ {day_min_pct:.2f}%）')
+    elif day < 0 and day_min_pct >= 0:
+        missing.append(f'当日主力净流出 {abs(day) / 1e4:.0f} 万')
+    # 20 日累计拿不到时（本地历史还没攒够 20 个交易日）只校验当日，
+    # 并在文案里标出进度 —— 不静默跳过，也不因此把票全线拦死。
+    if d20 is not None and d20 < d20_min:
+        missing.append(f'20 日主力累计 {d20 / 1e4:+.0f} 万（需 ≥ {d20_min / 1e4:+.0f} 万，'
+                       f'说明这波是散户抬的）')
+
+    src_name = '同花顺' if c.get('day_src') == 'ths' else '东财'
+    detail = f'主力当日 {day / 1e4:+.0f} 万（{src_name}口径）'
+    if day_pct is not None:
+        detail += f'（占流通 {day_pct:+.2f}%）'
+    if d20 is not None:
+        detail += f'，20 日累计 {d20 / 1e4:+.0f} 万'
+    else:
+        detail += f'，20 日累计积累中 {d20_n}/20 天（本轮只校验当日）'
+    if c.get('stale'):
+        # 接口限流时用的是旧快照，必须在推送文案里说清，避免当成实时数据决策
+        detail += f"（数据源限流，用 {c.get('date', '?')} 快照）"
+    return (not missing), missing, detail
+
 
 def get_atr14(code, market='sz'):
     """14 日 ATR（绝对价）。股票 market history / ETF fund history，当日缓存。
@@ -509,7 +1327,7 @@ def get_atr14(code, market='sz'):
     rows = []
     for cmd in (['market', 'history'], ['fund', 'history']):
         try:
-            p = subprocess.run(['hithink-finance', '--source', 'remote'] + cmd +
+            p = subprocess.run([_HITHINK_BIN, '--source', 'remote'] + cmd +
                                ['--thscode', ths, '--start-ms', str(start_ms),
                                 '--end-ms', str(now_ms), '--format', 'json'],
                                capture_output=True, text=True, timeout=25)
@@ -793,6 +1611,17 @@ def check_position(code, name, market, cfg, state):
 
 # ─── 候选股监控 ───────────────────────────────────────────────────────────
 def check_watched(code, name, market, cfg, state):
+    # 2026-12-09 老大指示：回马枪池其余票暂时静音（cfg['mute']=1）——跟踪照旧
+    # （评估、state 去重、cron 日志留痕全部不变），只是不推飞书。涨停/V反包
+    # 事件线同静音。解除：把池条目 mute 字段删掉或设 0。
+    _muted = bool(cfg.get('mute'))
+    def _push(text, emoji='🐉'):
+        if _muted:
+            import sys as _sys
+            print(f'[MUTED-{code}] {emoji} {str(text)[:100]}', file=_sys.stderr)
+            return
+        send_feishu(text, emoji)
+
     """候选股：建仓触发 (entry_max) / reversal / pullback
 
     ── 2026-11-11 改造：状态语义 → 穿越语义 ──────────────────────────────
@@ -818,6 +1647,15 @@ def check_watched(code, name, market, cfg, state):
     trigger_price = cfg.get('entry_max')
     ideal_price  = cfg.get('entry_min')
     rmn          = cfg.get('ratio_min', 0)
+    # 2026-12-09 老大点头：个股五档比闸失效（挂单是冰山一角，瞬时比值是噪音）。
+    # 实测候选池 14 只 13:26 同刻比值 0.21~19.39，盘口挂单仅占当日成交量 0.00~0.01%，
+    # 东信和平 13:21 比值 0.20 被拦、13:23 涨停；蓝箭电子 2.64→0.68 仅隔 13 分钟。
+    # ETF 有做市商双边挂单（盘口厚），保留该闸；个股统一失效，确认交给
+    # 量比（confirm_vol_min/max）+ 收盘位置 + confirm_rounds + 板块/资金闸。
+    # 台账 ratio_min 字段保留原值备查，脚本层覆盖，不改 14 个条目。
+    ETF_PREFIXES = ('15', '16', '51', '52', '56', '58', '59')
+    if rmn and not code.startswith(ETF_PREFIXES):
+        rmn = 0
     sl           = cfg.get('stop_loss')
     sig_type     = cfg.get('signal_type', 'pullback')
     # 观察型：只提示触达评估位，不推建仓指令（老大明确「观察不改档」的票）
@@ -865,8 +1703,18 @@ def check_watched(code, name, market, cfg, state):
     _limit_up = round(float(prev_f) * (1 + _cap), 2)
     if price >= _limit_up - 1e-9 and 'limit_up' not in _fired:
         state['triggered'].setdefault(code, []).append('limit_up')
-        send_feishu(f'🔴 {name} 涨停 {price:.2f}！候选池情绪激活——原参数若已作废，今日收盘后需重估入池', '🔴')
+        _push(f'🔴 {name} 涨停 {price:.2f}！候选池情绪激活——原参数若已作废，今日收盘后需重估入池', '🔴')
         return f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 涨停预警已推（limit_up）'
+
+    # ── 2026-12-09 新增：涨停台静默（老大点头）────────────────────────────
+    # 背景：002017 13:23 封板后，13:31/13:35/13:41 建仓分支连推「请确认建仓」
+    # —— 封板买不到，追板是情绪票玩法不属于波段体系；卖五档为 0 时腾讯五档比
+    # 被脚本置 10，旧闸也拦不住。现价 ≥ 涨停价 95%（10% 板 ≈ +9.5%、20% 板
+    # ≈ +19%）即视为涨停台，建仓分支（reversal/pullback/new_theme）全部静默，
+    # 只保留上面的涨停预警事件线。炸板回落后自动恢复评估。
+    if price >= float(prev_f) * (1 + _cap * 0.95):
+        return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 已在涨停台'
+                f'（涨停 {_limit_up:g} 的 95% 以上），建仓分支静默，只留涨停预警')
 
     # V 型反包线：当日最低曾破止损或 confirm_low_floor（= 原参数作废），
     # 但现价已收回下沿/触发位上方 → 提醒「此票没死，明日重估」，不构成当日建仓指令。
@@ -877,7 +1725,7 @@ def check_watched(code, name, market, cfg, state):
     if (_broke_sl or _broke_floor) and price >= _recover_ref - 1e-9 and 'v_reversal' not in _fired:
         state['triggered'].setdefault(code, []).append('v_reversal')
         _what = '止损' if _broke_sl else f'下沿 {_floor:g}'
-        send_feishu(f'🔄 {name} V 型反包：当日最低 {down_price:.2f} 曾破{_what}，'
+        _push(f'🔄 {name} V 型反包：当日最低 {down_price:.2f} 曾破{_what}，'
                     f'现价 {price:.2f} 已收回（涨 {data["chg_pct"]:+.2f}%）——原参数当日作废，明日重估', '🔄')
         return f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) V 型反包预警已推（v_reversal）'
 
@@ -926,14 +1774,21 @@ def check_watched(code, name, market, cfg, state):
         治本是让代码真的去校验 condition 里写的每一项，而不是事后屏蔽重复。
         """
         missing = []
+        # 2026-12-08 B 方案：防飞刀闸从布尔开关升级为「当日跌幅上限」。
+        # confirm_bullish: true ≡ confirm_max_drop_pct: 1.0（旧语义 price < open×0.99 向后兼容）；
+        # confirm_max_drop_pct: X = 现价比当日开盘跌超 X% 即拦截（单边阴跌不接飞刀）。
+        # 两者同配取更严（更小值）；confirm_bullish: false 且未配 max_drop_pct = 不启用这道闸。
+        # 实例：2026-12-08 600900 开 31.15 现价 30.53 = -1.99%，confirm_bullish 布尔版
+        # 只会一刀切（要么 1% 全拦要么全放），升级后 2.0 可放行正常回踩、拦住深跌。
+        _drop_pct = cfg.get('confirm_max_drop_pct')
         if cfg.get('confirm_bullish'):
-            # 2026-11-27 改：收阳在弱势盘口常「永远不满足」——510880 开 3.400 全天不涨回开盘，
-            # 卡了三天不触发。2 年回测：收阳单独加进来是负贡献（5 日 -0.03%、20 日 -0.14%，
-            # 上涨市 -0.20%），且它会与「price <= trigger」（现价须在触发位下方）互相打架。
-            # 改成「现价不能比开盘再跌 1% 以上」——保留「跌势中不接飞刀」的原意，放开"必须红盘"的死条件。
+            _drop_pct = 1.0 if _drop_pct is None else min(float(_drop_pct), 1.0)
+        if _drop_pct is not None:
             op = data.get('open')
-            if op is not None and price < op * 0.99:
-                missing.append(f"跌幅过深（现价 {price:.3f} < 开盘 {round(op,3)} × 0.99）")
+            if op is not None and price < float(op) * (1 - float(_drop_pct) / 100):
+                missing.append(
+                    f'当日跌幅过深（现价 {price:.3f} 比开盘 {float(op):g} 跌超 '
+                    f'{float(_drop_pct):g}%，单边阴跌不接飞刀）')
         vmax = cfg.get('confirm_vol_max')
         if vmax is not None:
             v = data.get('vol_ratio')
@@ -954,7 +1809,54 @@ def check_watched(code, name, market, cfg, state):
                 missing.append('量比数据缺失')
             elif v < float(vmin):
                 missing.append(f'放量（量比 {v:.2f} 需 ≥ {vmin}）')
-        return (not missing), missing
+        # 收盘位置闸（2026-12-07 新增）：收盘价在当日振幅区间的相对位置（0~100%）。
+        # 用途：在「没有板块闸可用的赛道」（如港股科技，hithink 板块库里没有对应板块，
+        # 且东财主力资金流接口会被拒）做资金流向的代理判断。
+        # 原理：主力净流出期间的特征是「缩量 + 收盘位置低（尾盘被压）」；净流入时相反。
+        # 2026-12-07 实测 513180：11-30~12-04 连续主力净流出期间收盘位置 83%→14%→38%→44%→6%，
+        # 而 11-27 那根 +5.58% 的真反弹收盘位置 96.3%。故用「收盘位置 ≥ 阈值」作为资金转正的代理。
+        cpos_min = cfg.get('confirm_close_pos_min')
+        if cpos_min is not None:
+            hi = data.get('high')
+            lo = data.get('low')
+            if hi is None or lo is None or float(hi) <= float(lo):
+                missing.append('收盘位置数据缺失（无高低价）')
+            else:
+                cpos = (price - float(lo)) / (float(hi) - float(lo)) * 100
+                if cpos < float(cpos_min):
+                    missing.append(
+                        f'收盘位置偏低（{cpos:.0f}% 需 ≥ {float(cpos_min):.0f}%，'
+                        f'现价 {price:.3f} 收在当日 {lo:.3f}~{hi:.3f} 区间的下沿）')
+        # 板块排名闸（2026-12-07 新增）：板块不转强就不建仓。
+        # 002017 东信和平实例：12-07 量子科技 470/480（97.9%）、信创 334/480，
+        # 板块闸否 → 即使价格回到接货区也不发建仓信号，等板块同步转强再动。
+        #
+        # ⚠️ 达标时的排名说明走**返回值**而非塞进 missing —— missing 语义是「未满足的条件」，
+        # 混入说明会让日志出现「条件未满足：量子科技排名 12/480」这种自相矛盾的话。
+        _sr_ok = True
+        _sr_detail = ''
+        _sr_max = cfg.get('sector_rank_max')
+        if _sr_max is not None:
+            _secs = cfg.get('sectors') or []
+            _sr_ok, _sr_miss, _sr_detail = sector_rank_gate(cfg, _secs)
+            if not _sr_ok:
+                missing.extend(_sr_miss)
+
+        # 主力资金闸（2026-12-07 新增）：**资金第一，板块第二**。
+        # 与板块闸的关键差别：板块闸是「加分项」，资金闸对情绪票是「否决项」——
+        # 因为情绪票没有估值底，回落时唯一能判「有没有人接」的就是主力资金。
+        # 603610 实例：当日 +1761 万看着还行，但 20 日累计 −1067 万，是散户抬的假板。
+        _detail_parts = []
+        if _sr_detail:
+            _detail_parts.append(f'板块 {_sr_detail}')
+        if cfg.get('flow_gate'):
+            _fl_ok, _fl_miss, _fl_detail = flow_gate(cfg, code, market,
+                                                     data.get('float_mcap'))
+            if not _fl_ok:
+                missing.extend(_fl_miss)
+            elif _fl_detail:
+                _detail_parts.append(f'资金 {_fl_detail}')
+        return (not missing), missing, '；'.join(_detail_parts)
 
     def _emit(tier, msg):
         rg = market_regime()
@@ -963,7 +1865,7 @@ def check_watched(code, name, market, cfg, state):
             if rg.get('mode') == 'risk_off':
                 msg += (f"；⚠ 避险模式：防御组5日超额 {rg['spread']:+.1f} 个点，"
                         f"题材/动量票不追，只做防御线回踩")
-        send_feishu(msg, '✅')
+        _push(msg, '✅')
         st = state_mark(state, code, tier)
         return msg, st
 
@@ -975,6 +1877,9 @@ def check_watched(code, name, market, cfg, state):
     if sig_type == 'new_theme':
         if cross_up and ratio >= rmn:
             tier = 'new_theme'
+            okp, pmsg = state_pending_gate(state, code, tier, cfg.get('confirm_rounds'))
+            if not okp:
+                return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 已达评估位，{pmsg}')
             if state_should_trigger(state, code, tier):
                 msg = (f'✅ {name} 达到建仓评估位！{_lbl_up} ≥ {trigger_price:g}，'
                        f'五档比{ratio:.2f}')
@@ -986,17 +1891,30 @@ def check_watched(code, name, market, cfg, state):
     # reversal 型：反弹站回 entry_max（穿越语义：昨收在下方 → 今日上穿）
     if sig_type == 'reversal':
         if cross_up and ratio >= rmn:
-            ok, missing = _confirm_gate(cfg, data, price, day_low)
+            ok, missing, sr_detail = _confirm_gate(cfg, data, price, day_low)
             if not ok:
+                state_pending_clear(state, code)
                 return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 已上穿{trigger_price:g}，'
                         f'确认条件未满足：' + '、'.join(missing))
             tier = 'reversal'
+            okp, pmsg = state_pending_gate(state, code, tier, cfg.get('confirm_rounds'))
+            if not okp:
+                return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 条件已满足，{pmsg}')
             if state_should_trigger(state, code, tier):
                 msg = (f'✅ {name} 反弹确认！{_lbl_up}上穿{trigger_price:g}，'
                        f'五档比{ratio:.2f}')
                 if sl: msg += f'，止损{sl}'
+                if sr_detail: msg += f'，{sr_detail}'
                 msg += '，请确认建仓' if not observe_only else '，（观察位触达，不构成下单指令）'
                 return _emit(tier, msg)
+        if cross_up:
+            # 2026-12-07 修：cross_up 成立但被五档比卡住时，**不能**落进下面的
+            # 「已在触发位上方（非今日上穿）」分支 —— 那个说法把原因说反了：
+            # 实际是「今日已上穿，但五档比不足」，不是「非今日上穿」。
+            # 影响面：所有 reversal 型候选（159766 / 002017 / 513180 等），
+            # 老大会误以为「昨天就上穿了，不用管」，实际只差一个确认条件。
+            return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 已上穿{trigger_price:g}，'
+                    f'但五档比{ratio:.2f} 不足 {rmn:g}，不触发建仓')
         if up_price >= trigger_price:
             # 已在上方 —— 若不是今日上穿，就是「长期站上方」，不再重复推
             return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 已在{trigger_price:g}上方'
@@ -1016,15 +1934,20 @@ def check_watched(code, name, market, cfg, state):
         if ideal_price is not None and price < float(ideal_price):
             return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 已跌破接货区下沿 '
                     f'{float(ideal_price):g}，不触发建仓（等下一档或重新评估）')
-        ok, missing = _confirm_gate(cfg, data, price, day_low)
+        ok, missing, sr_detail = _confirm_gate(cfg, data, price, day_low)
         if not ok:
+            state_pending_clear(state, code)
             return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 已进入接货区，'
                     f'确认条件未满足：' + '、'.join(missing))
         tier = 'pullback'
+        okp, pmsg = state_pending_gate(state, code, tier, cfg.get('confirm_rounds'))
+        if not okp:
+            return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 条件已满足，{pmsg}')
         if state_should_trigger(state, code, tier):
             msg = (f'✅ {name} 建仓信号！{_lbl_down}下穿{trigger_price:g}，'
                    f'五档比{ratio:.2f}')
             if sl: msg += f'，止损{sl}'
+            if sr_detail: msg += f'，{sr_detail}'
             msg += '，请确认建仓' if not observe_only else '，（观察位触达，不构成下单指令）'
             return _emit(tier, msg)
     if cross_down and price > trigger_price:
@@ -1034,6 +1957,12 @@ def check_watched(code, name, market, cfg, state):
         if price > trigger_price:
             return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 开盘即越过{trigger_price:g}'
                     f'（今日最低 {down_price:.3f} 曾在其下方，现价已冲高）→ 未给接货机会')
+        # 2026-12-07 修：cross_down 成立但被五档比卡住时，**不能**说成「非今日下穿」——
+        # 那是把原因说反了（与 1183 行 reversal 分支同型）。301348 14:19 实测：
+        # 昨收 20.78 已下穿 20.5、现价 20.25 仍在下方，真实原因是五档比 0.68 < 1.0。
+        if cross_down:
+            return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 今日已下穿{trigger_price:g}，'
+                    f'但五档比{ratio:.2f} 不足 {rmn:g}，不触发建仓')
         return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 现价仍在{trigger_price:g}下方'
                 f'（此前已跌破，非今日下穿，不构成触发）')
     return f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 等待回调下穿{trigger_price:g}'
@@ -1084,9 +2013,40 @@ def main():
 
     state = state_load()
 
-    # 2. 持仓监控
     triggered_msgs = []
     log_lines = []
+
+    # 1.5 批量预取（2026-12-08 方案 D2）：一次腾讯批量 + 一次 CLI 批量，
+    #     把本轮要看的所有票一次取回来。fetch_stock 随后直接查缓存。
+    #     实测 31 只：腾讯批量 0.106s（原本逐票 2.31s），五档比与逐票逐位一致。
+    try:
+        _all_codes = []
+        _all_pairs = []
+        for _f in (POS_FILE, WATCH_FILE, HUIMAQIANG_FILE, BUY_FILE):
+            if not os.path.exists(_f):
+                continue
+            _cfg = load_yaml(_f)
+            for _key in ('positions', 'watched', 'signals'):
+                for _s in (_cfg.get(_key) or []):
+                    _c = str(_s.get('code', ''))
+                    _m = str(_s.get('market', 'sz') or 'sz')
+                    if _c and _c not in _all_codes:
+                        _all_codes.append(_c)
+                        _all_pairs.append((_c, _m))
+        _t0 = time.time()
+        prefetch_quotes(_all_pairs)
+        _BATCH_STATS['total'] = f'{len(_all_codes)} 只 {time.time() - _t0:.2f}s'
+        log_lines.append(
+            f'[取数] 腾讯批量 {_BATCH_STATS.get("tencent_batch")} | '
+            f'CLI批量 {_BATCH_STATS.get("cli_batch")} | '
+            f'总计 {_BATCH_STATS.get("total")} | '
+            f'交叉校验差异 {_BATCH_STATS.get("cross_check_diff")}'
+            + (f' | CLI兜底 {_BATCH_STATS.get("cli_fallback")}'
+               if _BATCH_STATS.get('cli_fallback') else ''))
+    except Exception as e:
+        log_lines.append(f'[取数] 批量预取失败（回退逐票模式）: {type(e).__name__}: {e}')
+
+    # 2. 持仓监控
     try:
         pos_cfg = load_yaml(POS_FILE)
         for s in (pos_cfg.get('positions') or []):
@@ -1115,8 +2075,17 @@ def main():
         pass
 
     try:
-        watch_cfg = load_yaml(WATCH_FILE)
-        for s in (watch_cfg.get('watched') or []):
+        # 回马枪池（2026-12-09）：与主候选池同流程评估，跨文件按 code 去重
+        _watched_all = []
+        _seen_codes = set()
+        for _wf in (WATCH_FILE, HUIMAQIANG_FILE):
+            _cfg_w = load_yaml(_wf)
+            for _s in (_cfg_w.get('watched') or []):
+                _c = str(_s.get('code', ''))
+                if _c and _c not in _seen_codes:
+                    _seen_codes.add(_c)
+                    _watched_all.append(_s)
+        for s in _watched_all:
             code = str(s.get('code', ''))
             # 去重：已经在持仓的票不再触发候选股建仓信号
             if code in holding_codes:
@@ -1124,16 +2093,33 @@ def main():
             # 去重：候选股自己标记 status=done（已建仓）的也跳过
             if s.get('status') == 'done':
                 continue
+            # 2026-12-11：status=unexecutable（一手风险超1%预算、压不动）的票
+            #   连一手都超预算，不能买 → 不评估、不产生任何建仓信号。
+            #   它仍留在回马枪池里做形态跟踪（留痕），只是不进主池、不推送。
+            if s.get('status') == 'unexecutable':
+                continue
             name = s.get('name', '')
             market = s.get('market', 'sz')
+            # 2026-12-11 老大定：mute 票不产生任何对外消息。
+            #   _push() 只拦 webhook（飞书「股票提醒」群），但 stdout 的「⚠️ 触发:」段
+            #   是 stock_monitor_relay.py 转发到「闲聊免费」群的数据源 —— 绕过 _push
+            #   就把静音票推出去了（2026-12-11 实测：001282 回马枪池非 TOP5，
+            #   一天从该段漏推 4 次建仓信号）。
+            #   所以 mute 必须在**触发段**再拦一道，不是只拦 webhook。
+            _muted = bool(s.get('mute'))
             result = check_watched(code, name, market, s, state)
             if result:
                 if isinstance(result, tuple):
                     msg, state = result
-                    triggered_msgs.append(msg)
+                    if _muted:
+                        # 静音票：只在 cron 日志留痕，不进触发段（relay 无从转发）
+                        log_lines.append(f'[候选] {code} {name}: [MUTED] {msg}')
+                    else:
+                        triggered_msgs.append(msg)
+                        log_lines.append(f'[候选] {code} {name}: {msg}')
                 else:
                     msg = result
-                log_lines.append(f'[候选] {code} {name}: {msg}')
+                    log_lines.append(f'[候选] {code} {name}: {msg}')
     except Exception as e:
         log_lines.append(f'候选监控异常: {e}')
 
@@ -1178,9 +2164,16 @@ def main():
     if triggered_msgs:
         out += '\n\n⚠️ 触发:\n' + '\n'.join(triggered_msgs)
 
-    os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
-    with open(LOG_FILE, 'w') as f:
+    # 日志也走 DRY 保护：演习写到 _dry 副本，绝不覆盖真运行日志。
+    # 否则干跑后 cron/output/stock_monitor.txt 只剩演习那一次的内容，
+    # 把盘中真实运行历史冲掉（2026-12-08 踩中）。
+    dry = bool(os.environ.get('STOCK_MONITOR_DRY'))
+    log_path = LOG_FILE.replace('.txt', '_dry.txt') if dry else LOG_FILE
+    os.makedirs(os.path.dirname(log_path), exist_ok=True)
+    with open(log_path, 'w') as f:
         f.write(out)
+    if dry:
+        print(f'[DRY-LOG] 干跑日志写入 {log_path}（真日志 {LOG_FILE} 未动）')
     print(out)
     return 0
 
