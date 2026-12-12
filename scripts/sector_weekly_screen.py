@@ -274,11 +274,19 @@ def etfs_for(sector_name, emap):
     return hits
 
 
-def emit_pending(top, sectors, day):
+def emit_pending(top, sectors, day, mode="l3"):
     """L2 → 观察池的待入池清单（2026-11-27 补的断点）。
 
     只生成清单，不写台账：入池必须老大点头。
     已在观察池/候选池的代码自动跳过。
+
+    ⚠ mode 决定文件名后缀（2026-12-10 加）：老大定「双跑」——
+      日更跑全市场自选板块（mode=auto）、周日再跑一次 L3 主线版（mode=l3）。
+      两种口径若落同一个 pending_YYYY-MM-DD.json，**后跑的会覆盖先跑的**，
+      日更清单读到的就可能是周度旧版（或反之）。必须靠后缀分开。
+        mode=auto → pending_YYYY-MM-DD_auto.json（板块自选，日更用）
+        mode=l3   → pending_YYYY-MM-DD_l3.json（主线板块，周度用）
+      无后缀的旧文件名保留兼容（pool_churn 读取时按 mtime 回退）。
     """
     pool_dir = os.path.expanduser("~/.hermes/stock-portfolio")
     existing = set()
@@ -313,9 +321,13 @@ def emit_pending(top, sectors, day):
             "entry_max_ref": r["entry_max"], "stop_loss_ref": r["stop_loss"],
             "source": f"sector_weekly_screen {day}",
         })
-    path = os.path.join(OUT, f"pending_{day}.json")
+    # 两种口径一律带后缀，绝不共用文件名（否则互相覆盖）。
+    #   auto → pending_YYYY-MM-DD_auto.json（日更：板块自选）
+    #   l3   → pending_YYYY-MM-DD_l3.json（周度：L3 主线板块）
+    path = os.path.join(OUT, f"pending_{day}_{mode}.json")
     with open(path, "w") as f:
-        json.dump({"date": day, "sectors": [s["name"] for s in sectors], "pending": rows},
+        json.dump({"date": day, "mode": mode,
+                   "sectors": [s["name"] for s in sectors], "pending": rows},
                   f, ensure_ascii=False, indent=1)
     return path, rows
 
@@ -343,6 +355,10 @@ def main():
 
     # ── L3 → L2 主线过滤（2026-11-27 接通）────────────────────────────
     # L3 定性判出的主线板块，L2 只在这些板块里选股；没有则全市场扫描。
+    # mode 口径标记（2026-12-10 双跑加）：
+    #   l3  → --from-l3 / --sectors，板块池来自 L3 主线（周度口径）
+    #   auto → 板块按当日涨幅自选（日更口径）
+    # ⚠ 必须在此处（want 算完之后）定义 —— 后面落盘和 emit_pending 都要用。
     want, scope_note = [], "全市场扫描"
     if args.sectors:
         want = [s.strip() for s in re.split(r"[,，、]", args.sectors) if s.strip()]
@@ -353,6 +369,7 @@ def main():
             scope_note = f"L3 主线 {os.path.basename(l3_file or '')}：" + "/".join(want)
         else:
             print(f"[warn] {l3_file or L3_DIR} 里没有 L2_SECTORS 标记，退回全市场", file=sys.stderr)
+    mode = "l3" if want else "auto"
     if want:
         inds, cons = filter_sectors(inds, cons, want)
         print(f"L3 主线过滤 → 行业 {len(inds)} / 概念 {len(cons)}：{want}", file=sys.stderr)
@@ -587,12 +604,13 @@ def main():
            "> 〔深跌反转〕= 距年线 <-20% 但当日涨幅≥3% 且板块内涨停≥3 只，按「资金新进反转」处理，不是阴跌。",
            "> 个股位置：>+60% 高位不追；<-20% 只在〔深跌反转〕板块内保留，其余深跌票剔除。",
            "> 解禁/减持、股东户数需人工核（脚本取不到）。"]
-    open(os.path.join(OUT, f"{day}.md"), "w").write("\n".join(md))
+    # ⚠ 同样要带 mode 后缀 —— 主报告同样会被双跑互相覆盖（2026-12-10 加）
+    open(os.path.join(OUT, f"{day}_{mode}.md"), "w").write("\n".join(md))
     json.dump({"date": day, "sectors": sectors, "picks": top},
-              open(os.path.join(OUT, f"{day}.json"), "w"), ensure_ascii=False, indent=1)
+              open(os.path.join(OUT, f"{day}_{mode}.json"), "w"), ensure_ascii=False, indent=1)
     print("\n".join(md))
-    print(f"\n落盘: {OUT}/{day}.md", file=sys.stderr)
-    path, rows = emit_pending(top, sectors, day)
+    print(f"\n落盘: {OUT}/{day}_{mode}.md", file=sys.stderr)
+    path, rows = emit_pending(top, sectors, day, mode=mode)
     print(f"待入池清单 {len(rows)} 只（须老大点头才写观察池）: {path}", file=sys.stderr)
 
 
