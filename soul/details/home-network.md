@@ -5,7 +5,7 @@
 | IP | 设备 | 备注 |
 |---|---|---|
 | 192.168.31.50 | 软路由 ImmortalWRT（旁路） | 跑 Nikki (mihomo) 代理，SSH root/123456，LuCI web/123456 |
-| 192.168.31.10 | NAS 飞牛 (YDL) | 灵爪/OpenClaw 18789，SSH YDL/YDL32021976w |
+| 192.168.31.10 | NAS 飞牛 (YDL) | 灵爪/OpenClaw 18789，SSH YDL/[见 `~/.hermes/netops/credentials.yaml` 的 `devices.nas-fn.password`] |
 | 192.168.31.141 | **本机 yu-K46CM** | 老大主笔记本，sudo YDL32021976 |
 
 ## 关键身份澄清：K46CM 是主笔记本，不是"网关"
