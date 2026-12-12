@@ -3,8 +3,8 @@
 ## 邮箱（权威源，channels.md 不重复）
 
 - 工作邮箱：yu.dingli@bekaert.com（贝卡尔特内部）
-- QQ 邮箱（备用）：243966637@qq.com
-- Hermes 收件（home channel）：452512209@qq.com
+- **本人 QQ 邮箱：452512209@qq.com** —— 同时是 Hermes 邮件通道收发账号（`EMAIL_ADDRESS` / `EMAIL_HOME_ADDRESS`），IMAP `imap.qq.com` / SMTP `smtp.qq.com`，授权码在 `.env`（明文不落 memory）；龙爪已实测登录成功（2026-12-07：IMAP login OK、INBOX 315 封、SMTP login OK）
+- 老婆 QQ 邮箱：243966637@qq.com（发旅游方案等附件时用）
 
 ## 工作领域
 
