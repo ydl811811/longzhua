@@ -53,6 +53,7 @@ def fetch(codes):
 
 def analyze(rows):
     c = [x['close_price'] for x in rows]
+    low = [x['low_price'] for x in rows]
     d = [datetime.datetime.fromtimestamp(x['date_ms'] / 1000).strftime('%Y-%m-%d') for x in rows]
     i = len(c) - 1
     e12, e26 = ema(c, 12), ema(c, 26)
@@ -85,8 +86,24 @@ def analyze(rows):
     turn_line = price_for_dif(dif[i])          # DIF 不跌即拐头 → 结构线
     vanish_line = price_for_dif(prev_dif_low)  # DIF 跌回前低 → 消失线
 
+    # 结构存活状态（对应他的纠错标准「钝化消失」，不是「今天 DIF 是否继续上拐」）：
+    #   底部结构 = 价格创阶段新低形成钝化后，DIF 首次上拐的那一天；
+    #   结构一旦形成就持续有效，直到 DIF 跌回该结构的钝化参照低点（= 钝化消失 = 纠错）。
+    # 起点锚定在价格低点附近的那次上拐（底部结构），不是最近一次任意上拐。
+    struct_alive = False
+    struct_from = None
+    lo_i = min(range(max(i - LOOKBACK, 0), i + 1), key=lambda t: low[t])
+    cand = [t for t in range(lo_i, min(i + 1, lo_i + 15))
+            if t >= 1 and dif[t] > dif[t - 1]]
+    for j in cand:                      # 从最早的底部上拐开始找
+        ref = min(dif[j - LOOKBACK:j]) if j >= LOOKBACK else min(dif[:j])
+        if min(dif[j:i + 1]) > ref:
+            struct_alive, struct_from = True, d[j]
+            break
+
     ma250 = sum(c[-250:]) / 250 if len(c) >= 250 else None
     return dict(date=d[i], close=c[i], dif=dif[i], dea=dea[i], hist=2 * (dif[i] - dea[i]),
+                struct_alive=struct_alive, struct_from=struct_from,
                 dif_prev=dif[i - 1], seq_low=cnt, seq_high=cnt_hi, dunhua=dunhua,
                 struct=struct, vanish=vanish, struct_line=turn_line, vanish_line=vanish_line,
                 ma250=ma250, above=bool(ma250 and c[i] > ma250),
@@ -99,12 +116,24 @@ def verdict(res):
     """他的仓位口径 + 龙爪的年线过滤"""
     hun = [r for r in res.values() if r['dunhua'] and 9 <= r['seq_low'] <= 10]
     formed = [r for r in res.values() if r['struct']]
+    alive = [r for r in res.values() if r['struct_alive']]
     above = [r for r in res.values() if r['above']]
     n = len(res)
     sh = res['000001.SH']
-    if formed:
-        raw = '结构成立 → 他给 8 成~满仓'
+    if alive:
+        nf = len(alive)
+        raw = (f'底部结构仍存活 {nf}/{n} 个指数（纠错标准=日线钝化消失，未触发）'
+               f'；其中今日 DIF 继续上拐 {len(formed)} 个')
         filt = '满仓' if len(above) >= 3 else '最多 6 成（多数指数在年线下）'
+    elif formed:
+        nf = len(formed)
+        if nf >= 3:
+            raw = f'{nf}/{n} 个指数结构成立（广度足够） → 他给 8 成~满仓'
+            filt = '满仓' if len(above) >= 3 else '最多 6 成（多数指数在年线下）'
+        else:
+            raw = (f'结构仅 {nf}/{n} 个指数成立（广度不足）→ 不得引用「8成~满仓」'
+                   f'；他本人的纠错标准是日线钝化消失，按规则持股')
+            filt = '最多 6 成（多数指数在年线下）'
     elif len(hun) >= 3:
         raw = f'{len(hun)} 个指数钝化+低9 → 他给满仓（左侧）'
         filt = '最多 4 成观察仓（年线下方，胜率不支持满仓）' if len(above) < 3 else '可按 6-8 成'
@@ -129,13 +158,16 @@ def main():
     L = []
     L.append(f'## 徐小明框架日线扫描（{res["000001.SH"]["date"]}）')
     L.append('')
-    L.append('| 指数 | 收盘 | 年线 | DIF | 钝化 | 低9 | 结构线 | 消失线 | 结构 |')
-    L.append('|---|---|---|---|---|---|---|---|---|')
+    L.append('| 指数 | 收盘 | 年线 | DIF | 钝化 | 序列计数 | 结构线(明日) | 消失线(明日) | 今日DIF上拐 | 结构存活 |')
+    L.append('|---|---|---|---|---|---|---|---|---|---|')
     for code, nm in IDX:
         r = res[code]
         L.append(f"| {nm} | {r['close']:.0f} | {r['pct_year']:+.1f}% | {r['dif']:.0f} | "
                  f"{'成立' if r['dunhua'] else '消失'} | {r['seq_low']} | "
-                 f"{r['struct_line']:.0f} | {r['vanish_line']:.0f} | {'✅成立' if r['struct'] else '未形成'} |")
+                 f"{r['struct_line']:.0f} | {r['vanish_line']:.0f} | {'✅' if r['struct'] else '—'} "
+                 f"| {'✅' if r['struct_alive'] else '—'} ({r['struct_from'] or '—'}) |")
+    L.append('> 序列计数 = 连续「收盘 < 4日前收盘」的天数（非「已低9」）；'
+             '结构线/消失线均为**明日单日**口径，每天重算，非固定关口。')
     L.append('')
     L.append(f"**他的口径**：{raw}")
     L.append(f"**龙爪过滤**：{filt}")
@@ -144,7 +176,8 @@ def main():
     L.append(f"上证明日两个价位：**收 {sh['struct_line']:.0f} 上方 = 结构成立**；"
              f"**收 {sh['vanish_line']:.0f} 下方 = 钝化消失（纠错）**。今收 {sh['close']:.0f}。")
     L.append(f"年线上方指数 {sum(1 for r in res.values() if r['above'])}/{len(res)}；"
-             f"钝化+低9 {len(hun)} 个；结构成立 {len(formed)} 个。")
+             f"钝化+低9 {len(hun)} 个；今日 DIF 上拐 {len(formed)} 个；"
+             f"底部结构存活 {sum(1 for r in res.values() if r['struct_alive'])}/{len(res)} 个。")
     report = '\n'.join(L)
     print(report)
 
@@ -153,17 +186,39 @@ def main():
     day = sh['date']
     open(os.path.join(OUT_DIR, f'{day}.md'), 'w').write(report + '\n')
     csv_path = os.path.join(OUT_DIR, 'forward_test.csv')
-    new = not os.path.isfile(csv_path)
-    with open(csv_path, 'a', newline='') as f:
+    HDR = ['date', 'index', 'close', 'dif', 'dunhua', 'struct', 'seq_low',
+           'struct_line', 'vanish_line', 'pct_year', 'struct_alive']
+    new_rows = []
+    for code, nm in IDX:
+        r = res[code]
+        new_rows.append([day, code, round(r['close'], 2), round(r['dif'], 2), int(r['dunhua']),
+                         int(r['struct']), r['seq_low'], round(r['struct_line'], 2),
+                         round(r['vanish_line'], 2), round(r['pct_year'], 2),
+                         int(r['struct_alive'])])
+    # 重跑同一天不得产生重复行：读回旧表 → 丢掉同 (date,index) → 合并写回
+    old_rows = []
+    if os.path.isfile(csv_path):
+        with open(csv_path, newline='') as f:
+            rd = csv.reader(f)
+            next(rd, None)          # 跳过表头
+            for row in rd:
+                if not row or len(row) < 2:
+                    continue
+                row = row[:len(HDR)]
+                while len(row) < len(HDR):
+                    row.append('')  # 老行缺列（如新增 struct_alive）→ 补空
+                old_rows.append(row)
+    keep = [r for r in old_rows if not (r[0] == day and r[1] in {c for c, _ in IDX})]
+    merged = keep + new_rows
+    # 全表按 (date,index) 去重：同一键多次写入只保留最后一次
+    dedup = {}
+    for r in merged:
+        dedup[(r[0], r[1])] = r
+    merged = sorted(dedup.values(), key=lambda r: (r[0], r[1]))
+    with open(csv_path, 'w', newline='') as f:
         w = csv.writer(f)
-        if new:
-            w.writerow(['date', 'index', 'close', 'dif', 'dunhua', 'struct', 'seq_low',
-                        'struct_line', 'vanish_line', 'pct_year'])
-        for code, nm in IDX:
-            r = res[code]
-            w.writerow([day, code, round(r['close'], 2), round(r['dif'], 2), int(r['dunhua']),
-                        int(r['struct']), r['seq_low'], round(r['struct_line'], 2),
-                        round(r['vanish_line'], 2), round(r['pct_year'], 2)])
+        w.writerow(HDR)
+        w.writerows(merged)
 
     if '--push' in sys.argv:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
