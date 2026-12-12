@@ -124,6 +124,10 @@ def check():
     BASE_DIR = _os.path.dirname(POS)
 
     # 4) 同一代码不得同时在持仓和候选池（候选池有两份 yaml，只删一份 = 没删）
+    #    —— 2026-12-08 例外：接回型条目（pool_action: reentry / signal_type=pullback
+    #    且 pool_reason 提到「接回」）本来就是「持仓 + 候选」并存的设计：
+    #    靠 stock_monitor.py 的 holding_codes 去重实现「持仓时静默、清仓后启用」。
+    #    误把这类条目当漂移删掉 = 直接毁掉老大定的接回策略（12-08 我差点这么干）。
     for _cf in ('candidates_watch.yaml', 'monitor_watched.yaml'):
         _cfp = _os.path.join(BASE_DIR, _cf)
         if not _os.path.exists(_cfp):
@@ -138,7 +142,14 @@ def check():
             for _c in (_cdoc.get(_ck) or []):
                 _cc = str(_c.get('code'))
                 if _cc in mp_h:
-                    problems.append(f'{_cc}: 同时在持仓和 {_cf}#{_ck} —— 已持仓不该再当候选，会每天重复推建仓信号')
+                    # 接回型条目：与持仓并存是设计，不是漂移
+                    _is_reentry = (
+                        str(_c.get('pool_action') or '').lower() == 'reentry'
+                        or '接回' in str(_c.get('pool_reason') or '')
+                        or '接回' in str(_c.get('note') or '')[:400]
+                    )
+                    if not _is_reentry:
+                        problems.append(f'{_cc}: 同时在持仓和 {_cf}#{_ck} —— 已持仓不该再当候选，会每天重复推建仓信号（若这是接回型条目，请在条目里注明「接回」以便豁免）')
                 if str(_c.get('status') or '').startswith('converted_to_holding'):
                     problems.append(f'{_cc}: {_cf}#{_ck} 仍是 converted_to_holding 残留条目，应彻底移除')
 
