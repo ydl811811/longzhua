@@ -421,12 +421,46 @@ def write_back(results):
     return n
 
 
+def already_in_watched(code):
+    """该代码是否已在候选池（monitor_watched.yaml）。
+
+    2026-12-10 加：同一代码可能因「多策略」跨两池并存 —— 例如 002017 东信和平
+    右侧 reversal 策略在候选池（活锚，entry_max 跟随 MA60）、左侧 pullback 策略
+    降级进了观察池（静态死锚）。这时观察池这条判 READY 若照常提示「改 waiting_* 入候选」，
+    会与候选池已有的 reversal 条目重复，误导老大再升一次。
+    返回 True → 该条只作存档，不再提示升级。
+    """
+    try:
+        import yaml as _yaml
+        p = os.path.expanduser(
+            "~/.hermes/stock-portfolio/monitor_watched.yaml")
+        if not os.path.exists(p):
+            return False
+        d = _yaml.safe_load(open(p, encoding="utf-8")) or {}
+        for s in (d.get("watched") or []):
+            if str(s.get("code")) == str(code):
+                return True
+    except Exception:
+        return False
+    return False
+
+
 def print_report(results, mode="push"):
     ready = [r for r in results if r["verdict"] == "READY"]
     stale = [r for r in results if r["verdict"] == "STALE"]
     near = [r for r in results if r["verdict"] == "NEAR"]
     default_ok = [r for r in results if r["verdict"] == "DEFAULT_OK"]
     err = [r for r in results if r["verdict"] == "ERROR"]
+
+    # 已在候选池的代码不再提示升级（多策略跨池场景）
+    dup = [r for r in ready if already_in_watched(r["code"])]
+    if dup:
+        for r in dup:
+            r["verdict"] = "IN_WATCHED"
+            r["checks"].append({"name": "已在候选池",
+                                "value": "同代码另有策略在候选池，不重复提示升级",
+                                "ok": True})
+    ready = [r for r in ready if r["verdict"] == "READY"]
 
     if mode == "push" and not ready:
         return ""  # 无 READY 静默
