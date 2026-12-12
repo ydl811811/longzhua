@@ -6,7 +6,7 @@
 |---|---|---|
 | 飞书 (Feishu) | `oc_f53eb09e313670d12c8dc280b86313b2` | configured |
 | 微信 (Weixin) | `o9cq8075N3m2w7bhVoKiAwPR7yaM@im.wechat` | configured |
-| Email | `452512209@qq.com` | configured |
+| Email | `452512209@qq.com` | configured（老大本人 QQ 邮箱，同时是 Hermes 邮件收发账号）|
 | Telegram | configured（token 在 `.env`）| configured |
 | Discord | not configured | — |
 ## 邮箱 → 见 details/work.md
