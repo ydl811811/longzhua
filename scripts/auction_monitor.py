@@ -64,11 +64,16 @@ def load_targets():
         if isinstance(tp_list, list):
             pend = [t.get('target') for t in tp_list
                     if isinstance(t, dict) and t.get('status') == 'pending' and t.get('target')]
+            # ⚠️ 2026-12-07 修：pending 列表必须**优先**于扁平字段。
+            # 原逻辑是 `if tp1 is None: tp1 = pend[0]` —— 扁平字段 take_profit_1 一旦存在就抢先，
+            # pending 永不生效。后果：159928 消费ETF 的 TP1 0.712 已于 12-04 完成（卖 700 份），
+            # 脚本仍拿它当"待触发的止盈位"，天天误报「已过 TP1 0.71」；真实下一档是 0.730。
+            # 正确口径：止盈预警只看 status=pending 的档位；扁平字段仅作无嵌套列表时的兜底。
             if pend:
-                if tp1 is None:
-                    tp1 = pend[0]
-                if tp2 is None and len(pend) > 1:
-                    tp2 = pend[1]
+                tp1 = pend[0]
+                tp2 = pend[1] if len(pend) > 1 else None
+            elif tp1 is None:
+                tp1 = None
         # 观察期离场线（observation_mode_20261023.enabled）优先于台账 stop_loss
         # 原因：2026-10-23 老大定「剩余 3 只再观察一下」→ 台账 SL 早已破但语义是
         # 「不主动减仓」，真正的红线是 exit_line。玲珑 decision_engine 已用同样口径，
