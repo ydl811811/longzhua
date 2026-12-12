@@ -3,7 +3,7 @@
 ## 基本信息
 
 - IP: 192.168.31.10
-- 用户: **YDL（大写）** / 密码: YDL32021976w
+- 用户: **YDL（大写）** / 密码: 见 `~/.hermes/netops/credentials.yaml` 的 `devices.nas-fn.password`
 - SSH key: `~/.ssh/id_ed25519_new`（指纹 SHA256:pafPLXWBgqGllTrFdp+Rt8R4hWacuYPvJnF0OT5sZKs）
 - FNOS: 1.1.3102 / Kernel: 6.18.18-trim
 - 挂载点: **/vol1**（btrfs）⚠️ **不是** /volume1（群晖风格！）
@@ -15,12 +15,16 @@
 ## SSH 快速诊断命令
 
 ```bash
+# 凭据从凭据库读，不落明文
+NAS_PW="$(python3 -c 'import yaml;print(yaml.safe_load(open("/home/yu/.hermes/netops/credentials.yaml"))["devices"]["nas-fn"]["password"])')"
+SSHPASS_CMD="sshpass -p $NAS_PW"
+
 # 基础连通性
-sshpass -p 'YDL32021976w' ssh -o StrictHostKeyChecking=no YDL@192.168.31.10 "echo ok"
+$SSHPASS_CMD ssh -o StrictHostKeyChecking=no YDL@192.168.31.10 "echo ok"
 
 # sudo 自动化（NAS 的 sudo 无 TTY 限制，OK）
-sshpass -p 'YDL32021976w' ssh YDL@192.168.31.10 \
-  'echo "YDL32021976w" | sudo -S <命令>'
+$SSHPASS_CMD ssh YDL@192.168.31.10 \
+  'echo "$NAS_PW" | sudo -S <命令>'
 
 # **第一动作：先验证 IP** — ping + arp 确认 MAC 正确
 ping 192.168.31.10
@@ -62,11 +66,14 @@ arp -n 192.168.31.10
 ## 向 NAS 推文件的标准流程
 
 ```bash
+NAS_PW="$(python3 -c 'import yaml;print(yaml.safe_load(open("/home/yu/.hermes/netops/credentials.yaml"))["devices"]["nas-fn"]["password"])')"
+SSHPASS_CMD="sshpass -p $NAS_PW"
+
 # 推文件
-sshpass -p 'YDL32021976w' scp <本地文件> YDL@192.168.31.10:/vol1/1000/下载/程序/<file>
+$SSHPASS_CMD scp <本地文件> YDL@192.168.31.10:/vol1/1000/下载/程序/<file>
 
 # 验证（双向 sha256）
-sshpass -p 'YDL32021976w' ssh YDL@192.168.31.10 \
+$SSHPASS_CMD ssh YDL@192.168.31.10 \
   "ls -lh /vol1/1000/下载/程序/<file>; sha256sum /vol1/1000/下载/程序/<file>"
 ```
 
