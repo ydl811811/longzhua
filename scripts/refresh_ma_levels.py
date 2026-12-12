@@ -58,6 +58,14 @@ def main():
         code = str(it.get('code'))
         if args.code and code != args.code:
             continue
+        # 2026-12-10：降级观察的条目（watch_only）不再刷新均线锚。
+        # 降级时 park_params 是「降级那一刻」的接货区快照，若均线继续改写
+        # entry_max，快照会与实际接货区脱节，降级记录失去意义。
+        # 例：002017 东信和平降级时 entry_max=13.084（MA60 快照），
+        # 若继续跟随 MA60 每日变动，parked_params 就对不上真实锚点。
+        if str(it.get('status', '')).startswith('watch_only') and not args.code:
+            print(f"[SKIP] {code} {it.get('name')} 降级观察，不刷新均线锚")
+            continue
         gate = it.get('ma_gate')
         if not gate:
             continue
