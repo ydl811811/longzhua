@@ -10,7 +10,7 @@
 |---|---|
 | 家庭网络 / 设备 IP / 旁路网关历史 | `details/home-network.md` |
 | NAS（飞牛 FNOS / Docker / TV-box） | `details/nas.md` |
-| 灵爪（OpenClaw / NAS 上的 AI 助手 / 协作分工铁律） | `details/lingzhua.md` |
+| 灵爪（OpenClaw / NAS 上的 AI 助手） | `details/openclaw-ops.md` + skill `openclaw-lingzhua-ops`（原 lingzhua.md 已归档）|
 | 股票（决策台账 + 操作铁律 + 本金） | `details/stock.md` |
 | 工作（贝卡尔特 / 钢丝绳 / BFM 机型 / DP1-DP7） | `details/work.md` |
 | 联系方式 / Hermes 平台 channels | `details/channels.md` |
@@ -38,3 +38,6 @@
 - 2026-07-20 整理：MEMORY.md 重写为极简索引（1126 chars），本文件标为"老索引归档"
 - 2026-07-18 创建本索引文件
 - 2026-07-19 加入 discipline.md 引用
+- `openclaw-ops.md` —— OpenClaw(灵爪) 3 层套娃守护、stop/start/doctor 命令、搬家流程
+- `network-ops-2026.md` —— 统一入口面板、VM101 配置、网络运维教训全表、Tailscale 归档
+- `archive/pve-ros-dual-router-20260816.md` 等 3 份 PVE/RouterOS 历史方案 —— 已归档（一次性历史决策，非长期事实）
