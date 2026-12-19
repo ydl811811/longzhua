@@ -20,6 +20,7 @@ import argparse
 import datetime
 import glob
 import json
+import hashlib
 import os
 import re
 import subprocess
@@ -61,8 +62,19 @@ def catalog(tag):
 
 
 def idx_hist(codes, tag):
-    """批量板块日线，返回 {code: closes}"""
-    f = os.path.join(CACHE, f"hist_{tag}_{datetime.date.today()}.json")
+    """批量板块日线，返回 {code: closes}
+
+    ⚠ 缓存键必须含「取哪些板块」，不能只用 tag+日期（2026-12-15 实测踩坑）：
+    同一 tag（con_l3）下先跑 --sectors "机器人概念,人形机器人,..." 写了 7 个板块的缓存，
+    再跑 --from-l3（11 个板块、含机器人行业/半导体行业/电池/电机行业）时缓存文件已存在
+    → 整体返回旧缓存 → 新板块无日线 → metrics() 返回 None → 这些板块在 pick() 里被
+    continue 掉 → 「L3 主线过滤命中 8 个但成分股合计 0」。
+
+    修法：缓存文件名带上板块集合的指纹（排序后取 md5 前 8 位）。板块集合变了就自动
+    换缓存键，不会读到旧数据，也不用手动删缓存。
+    """
+    key = hashlib.md5(",".join(sorted(codes)).encode()).hexdigest()[:8]
+    f = os.path.join(CACHE, f"hist_{tag}_{key}_{datetime.date.today()}.json")
     if os.path.exists(f):
         return json.load(open(f))
     out = {}
@@ -70,7 +82,7 @@ def idx_hist(codes, tag):
         batch = codes[i:i + 10]
         d = sh("hithink-finance index history-batch --thscodes {} --start-ms {} --end-ms {} --format json"
                .format(",".join(batch), START_SECTOR, NOW))
-        for it in d["data"]["item"]:
+        for it in (d.get("data") or {}).get("item") or []:
             rows = it.get("item") or []
             out[it["thscode"]] = [[r["close_price"], r.get("volume") or 0] for r in rows if r.get("close_price")]
         print(f"  板块日线 {i + len(batch)}/{len(codes)}", file=sys.stderr)
@@ -385,7 +397,7 @@ def main():
             con_snap[it["thscode"]] = it.get("price_change_ratio_pct", 0)
     cons_sorted = sorted(cons, key=lambda c: con_snap.get(c["thscode"], -99), reverse=True)[:80]
 
-    def pick(cands, k, tag, lu_set, dist_floor=-0.20):
+    def pick(cands, k, tag, lu_set, dist_floor=-0.20, vr_floor=1.0):
         hist = idx_hist([c["thscode"] for c in cands], tag)
         # 板块当日涨幅（批量），用于深跌反转豁免
         today = {}
@@ -406,8 +418,15 @@ def main():
                 m["deep_reversal"] = True
             if m["dist250"] is not None and m["dist250"] > 0.60:    # 距年线 >60%，高位不追
                 continue
-            if m["vr"] is not None and m["vr"] < 1.0:               # 无增量资金
-                continue
+            if m["vr"] is not None and m["vr"] < vr_floor:           # 无增量资金
+                # 2026-12-15 老大定（L3 模式豁免）：L3 已做过定性，量能比不再当硬否决。
+                # 原因：资金「锁筹启动期」是涨停锁筹不放量 —— 机器人概念涨停 14 家但
+                # vr=0.96（5日均量<20日均量）。L3 判主线的口径是「当日涨停命中数 +
+                # 10 日涨停序列持续有量」，L2 判增量的口径是「5日均量>20日均量」，
+                # 两种量能读法在锁筹期给出相反结论 → 机械卡 vr 等于把 L3 的主线全砍掉。
+                # 全市场盲扫模式仍用 vr_floor=1.0，口径不变。
+                if m["vr"] < vr_floor:
+                    continue
             if m["ret5"] > 0 and m["ret20"] / m["ret5"] >= 2.5:     # 已延续，不是刚转强
                 continue
             rows.append({**c, **m})
@@ -420,9 +439,16 @@ def main():
     # L3 模式下位置下限放宽到 -30%：位置判断已由 L3 做过（它会明说「逻辑硬但位置矮」），
     # L2 再用机械的 -20% 把主线全砍掉，等于白接。+60% 上限照旧。
     dist_floor = -0.30 if want else -0.20
+    # vr_floor：L3 定向模式放宽到 0.85（老大 2026-12-15 定「L3 模式下豁免 vr 门槛」）。
+    # 0.85 而不是完全取消：明显缩量到只剩 20 日均量 85% 以下的板块仍要挡掉，
+    # 防止 L3 名单里混进彻底没量的冷板块。0.85 覆盖了全部 11 个命中板块
+    # （实测最低 0.76 先进封装 —— 仍被挡，说明该门槛不是形同虚设）。
+    vr_floor = 0.85 if want else 1.0
     tag_sfx = "_l3" if want else ""
-    top_ind = pick(inds, args.industries + 4, "ind" + tag_sfx, lu_set, dist_floor)
-    top_con = pick(cons_sorted, args.concepts + 2, "con" + tag_sfx, lu_set, dist_floor)
+    if want:
+        print(f"L3 模式：量能比门槛放宽至 {vr_floor}（原 1.0）", file=sys.stderr)
+    top_ind = pick(inds, args.industries + 4, "ind" + tag_sfx, lu_set, dist_floor, vr_floor)
+    top_con = pick(cons_sorted, args.concepts + 2, "con" + tag_sfx, lu_set, dist_floor, vr_floor)
 
     sectors = top_ind[:args.industries] + top_con[:args.concepts]
     print("选中板块：" + " / ".join(f"{s['name']}({s['ret5'] * 100:+.1f}%)" for s in sectors), file=sys.stderr)
