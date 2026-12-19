@@ -29,6 +29,21 @@
 - 网格自动成交是漏记主源（每周约 5 笔）
 - 加仓后止损必须按新均价上移（513050 案例：1.05→1.09 MA30）
 
+## 台账落盘入口（2026-12-16 老大定，勿重造）
+
+成交截图落台账**只用现成入口，不重新写脚本**（老大原话：「记住这个入口，不要每次都重新写脚本」）：
+
+| 场景 | 入口 |
+|---|---|
+| 批量/单笔清仓（首选） | `~/.hermes/scripts/ledger_writeback.py batch --file trades.json` |
+| 减仓 | `~/.hermes/scripts/manual_sell_exec.py` |
+| 定点改字段 | `skills/record-trade-execution/scripts/ledger_block_edit.py` |
+| 费率 | `ledger_writeback.py fee`（内置 6 条交割单实证自检） |
+
+费率唯一真源 = `skills/trading/stock-ledger-writeback/references/fee-rates.md`（股票佣金率 **0.00086**、ETF 0.00005、印花 0.0005 仅卖出、过户 0）。
+**不要从记忆或「万X」口头描述算费用** —— 「万0.86」= 0.000086 是错的，差 10 倍。
+完整纪律见 `record-trade-execution` + `stock-ledger-writeback` skill。
+
 ## 详细文档位置
 
 | 主题 | 文档 |
