@@ -48,6 +48,9 @@ POOL = os.path.expanduser("~/.hermes/stock-portfolio")
 WATCHED = os.path.join(POOL, "monitor_watched.yaml")
 OBSERVED = os.path.join(POOL, "monitor_observed.yaml")
 POSITIONS = os.path.join(POOL, "monitor_positions.yaml")
+# 2026-12-15：池无关的人工剔除清单。老大点掉的票不该在换血清单里再出现
+#   （移出池后 all_codes 只含「已在池内」的，移出的票会重新进「可加」名单）。
+EXCLUSIONS = os.path.join(POOL, "pool_exclusions.yaml")
 SMALL_CAP = os.path.join(POOL, "small_cap_pool.yaml")
 HUIMAQIANG = os.path.join(POOL, "huimaqiang_pool.yaml")
 OUT_DIR = os.path.expanduser("~/.hermes/output/pool_churn")
@@ -362,7 +365,29 @@ def pool_state():
     holding = {str(x["code"]) for x in p if str(x.get("status")) == "holding"}
     in_w = {str(x["code"]) for x in w}
     in_o = {str(x["code"]) for x in o}
+    # 2026-12-15：并入人工剔除清单 —— 老大点掉的票不再出现在「可加」名单。
+    #   否则移出池后它会重新进可加名单（all_codes 只含已在池内的）。
+    ex = load_exclusions()
+    if ex:
+        in_w |= ex
+        in_o |= ex
     return w, o, holding, in_w, in_o
+
+
+def load_exclusions():
+    """读池无关的人工剔除清单（pool_exclusions.yaml）。返回 code 集合。"""
+    if not os.path.exists(EXCLUSIONS):
+        return set()
+    try:
+        doc = load_yaml(EXCLUSIONS) or {}
+    except Exception:
+        return set()
+    out = set()
+    for x in doc.get("exclusions") or []:
+        c = x.get("code") if isinstance(x, dict) else x
+        if c:
+            out.add(str(c).strip())
+    return out
 
 
 def valid_ratio(w):
@@ -514,7 +539,16 @@ def main():
             continue
         new = [x for x in items if x["code"] not in all_codes]
         if not new:
-            lines.append(f"_全部 {len(items)} 只已在池内，无需加票_")
+            # 2026-12-15：区分「已在池内」与「已人工剔除」——剔除票不算「在池内」，
+            #   否则报告口径会误导（剔除票确实无需加，但原因是老大点掉了）。
+            _ex = load_exclusions()
+            _inpool = [x for x in items if x["code"] not in _ex]
+            _excl = [x for x in items if x["code"] in _ex]
+            if _excl:
+                lines.append(f"_全部 {len(items)} 只已在池内或已人工剔除，无需加票"
+                             f"（在池内 {len(_inpool)} 只 / 已剔除 {len(_excl)} 只）_")
+            else:
+                lines.append(f"_全部 {len(items)} 只已在池内，无需加票_")
             lines.append("")
             continue
         lines.append("| 代码 | 名称 | 建议分类 | 建议出处 | 现价 | ATR% | 触发区 | 止损 | ATR倍数 | 漏斗⑤ | 一手风险 | 触发区判读 |")
