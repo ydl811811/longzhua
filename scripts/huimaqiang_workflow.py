@@ -29,9 +29,89 @@ WATCH = '/home/yu/.hermes/stock-portfolio/monitor_watched.yaml'
 #    导致读持仓失败 → 已建仓票被重新写回候选池（2026-12-11 实测踩到）。
 POSITIONS_FILE = '/home/yu/.hermes/stock-portfolio/stock_shared/monitor_positions.yaml'
 OUT = HS.OUT
-ASSETS = 40271.62          # 总资产，单笔风险 1% 校验用
+# ⚠ 总资产不能硬编码（2026-12-14 实测踩坑）：
+#   旧值 ASSETS=40271.62 是 12-09 的快照，真实值已漂到 39645.62。
+#   硬编码 → 1% 风险上限算成 402.72 而非 396.46，
+#   边界票（如 000799 酒鬼酒 风险 402.7 元）会按旧口径过闸、按真实口径超限。
+#   口径：单笔风险上限 = 总资产 × 1%，总资产 = portfolio_state.yaml 的 account.total_assets。
+#   读不到就退回硬编码兜底并打印告警（不静默用错分母）。
+ASSETS_FALLBACK = 40271.62
+
+
+def total_assets():
+    """真实总资产（元）。portfolio_state.yaml 是账户层唯一真源。
+
+    ⚠ 自己 import yaml，不依赖 yaml_load()——本函数在模块级被调用，
+      而 yaml_load 定义在文件后部（晚于调用点）。
+    """
+    import os as _os
+    import yaml as _yaml
+    for path in ('/home/yu/.hermes/stock-portfolio/portfolio_state.yaml',
+                 '/home/yu/.hermes/stock-portfolio/portfolio.yaml'):
+        if not _os.path.exists(path):
+            continue
+        try:
+            d = _yaml.safe_load(open(path, encoding='utf-8')) or {}
+            acct = d.get('account') or d
+            v = acct.get('total_assets')
+            if v:
+                return float(v), path
+        except Exception:  # noqa: BLE001
+            continue
+    return ASSETS_FALLBACK, None
+
+
+ASSETS, ASSETS_SRC = total_assets()
 RISK_CAP = ASSETS * 0.01
+if ASSETS_SRC is None:
+    print(f"    ⚠ 读不到 portfolio_state.yaml，回退硬编码总资产 {ASSETS}（分母可能已漂）")
+else:
+    print(f"    总资产口径: {ASSETS}（源 {ASSETS_SRC}）→ 单笔风险上限 1% = {RISK_CAP:.2f}")
 TOPN = 5
+# 探测到的真实交易日（date='auto' 时由 step1 写入，供 step2/step3 使用）
+RESOLVED_DATE = None
+
+# ── 人工剔除黑名单（2026-12-15 老大定「选弱的剔除」后加）─────────────────
+# 背景：step2 是「今天命中 = 全部票」的**每日重建**，源池里没有任何跨天持久
+#   的人工剔除位。所以老大说「剔除某只」后，只从 monitor_watched.yaml 删条目
+#   是**无效的**——下一个交易日 19:00 的工作流会把它原样写回（实测 12-15：
+#   19:01 工作流把当天剔除的 002848/000799 又写回主池，还新增 603402）。
+# 修法：黑名单落在**源池文件**里（huimaqiang_pool.yaml 的 pool_excluded 键），
+#   step2 重建时排除、step3 写回主池时排除，两步同源、跨天持久。
+#   语义：老大亲手点掉、不希望再进候选池的票。放这里 = 永久排除，除非人工删。
+EXCLUDE_KEY = 'pool_excluded'
+
+
+def load_excluded():
+    """读源池的人工剔除黑名单。返回 set（读不到返回空集）。"""
+    try:
+        hp = yaml_load(HP)
+    except Exception:
+        return set()
+    raw = hp.get(EXCLUDE_KEY) or []
+    out = set()
+    for c in raw:
+        if isinstance(c, dict):
+            c = c.get('code')
+        if c:
+            out.add(str(c).strip())
+    return out
+
+
+def save_excluded(hp, codes, reasons=None):
+    """把黑名单写回源池（保留已有条目的 reason/时间）。"""
+    hp = hp if isinstance(hp, dict) else {}
+    old = {}
+    for c in (hp.get(EXCLUDE_KEY) or []):
+        if isinstance(c, dict) and c.get('code'):
+            old[str(c['code']).strip()] = c
+    for c in codes:
+        cs = str(c).strip()
+        if cs not in old:
+            old[cs] = {'code': cs, 'reason': (reasons or {}).get(cs, '老大人工剔除'),
+                       'excluded_at': datetime.datetime.now().strftime('%Y-%m-%d')}
+    hp[EXCLUDE_KEY] = [old[k] for k in sorted(old)]
+    return hp
 
 
 def step1_scan(date, source='db'):
@@ -39,7 +119,13 @@ def step1_scan(date, source='db'):
 
     source='db'  读本地库（依赖日更已下载）
     source='api' 直接拉 THS 接口全市场前复权日线（预筛剔科创/北证），不依赖日更
+
+    ⚠ date='auto' 时本函数会把探测到的真实交易日写进全局 RESOLVED_DATE。
+      原实现只改了局部变量 → 返回给调用方的仍是 'auto'，
+      step2 的 note 里写成「回马枪池重建auto」、step3 的 expires_at 用 'auto' 算日期直接崩
+      （2026-12-14 实测：ValueError: Invalid isoformat string: 'auto'）。
     """
+    global RESOLVED_DATE
     os.makedirs(OUT, exist_ok=True)
     if source == 'api':
         codes, meta, last = HS.api_universe()
@@ -50,6 +136,7 @@ def step1_scan(date, source='db'):
             if not probe:
                 print("    ❌ 无法探测接口最新交易日 → 终止（不写池）"); sys.exit(2)
             date = probe
+            RESOLVED_DATE = probe
             print(f"[1] 接口最新交易日探测: {date}")
         print(f"[1] API 直扫: 全市场{len(codes)}只 → 预筛(剔科创/北证){len(keep)}只, 扫描日={date}")
         start = (datetime.date.fromisoformat(date) - datetime.timedelta(days=80)).isoformat()
@@ -63,6 +150,10 @@ def step1_scan(date, source='db'):
             sys.exit(2)
     else:
         bars, meta, dates = HS.load_bars(date)
+        if date == 'auto' and dates:
+            date = max(dates)
+            RESOLVED_DATE = date
+            print(f"[1] 本地库最新交易日: {date}")
         print(f"[1] 扫描 {date}: 本地库 {len(bars)} 只")
     hits = HS.scan(bars, meta, dates, date)
     HS.enrich_quote(hits)
@@ -112,6 +203,8 @@ def step1_scan(date, source='db'):
         s.update(lock_score=round(lock), pos_score=round(ps), shrink_score=round(ss),
                  final_score=round(lock*0.4 + ps*0.3 + ss*0.3))
     scored.sort(key=lambda x: -x['final_score'])
+    if RESOLVED_DATE is None:
+        RESOLVED_DATE = date
     json.dump(scored, open(f'{OUT}/{date}_scored.json', 'w'), ensure_ascii=False, indent=1)
     print(f"[1] 扫描 {date}: {len(bars)}只 → 命中{len(hits)} → 打分{len(scored)}只")
     print(f"    TOP{TOPN}: {[(x['code'], x['final_score']) for x in scored[:TOPN]]}")
@@ -137,12 +230,30 @@ def holding_codes():
 
 
 def step2_rebuild_pool(scored, date, apply):
+    global RESOLVED_DATE
+    date = RESOLVED_DATE or date          # 'auto' → 真实交易日
     """重建回马枪池 = 今天命中全部票。持仓票也从选池删。"""
     today = {x['code']: x for x in scored}
     hp = yaml_load(HP)
+    # 2026-12-15：人工剔除黑名单 —— 老大点掉的票不再进池（跨天持久）。
+    #   必须在「今天命中」之前过滤，否则明天它又会被算成 added 写回来。
+    _excluded = load_excluded()
+    if _excluded:
+        _drop = [c for c in today if str(c).strip() in _excluded]
+        if _drop:
+            for c in _drop:
+                today.pop(c, None)
+            print(f"    ⛔ 人工剔除黑名单排除 {len(_drop)} 只: {_drop}")
     old = {p['code']: p for p in hp['watched']}
     removed = [c for c in old if c not in today]
     added = [c for c in today if c not in old]
+    # 板块反查（闸 2 的输入，2026-12-14 加）：一次扫完今天命中的所有票
+    _sectors = resolve_sectors(sorted(today.keys()))
+    _no_sec = [c for c in today if not _sectors.get(str(c))]
+    if _no_sec:
+        print(f"    ⚠ {len(_no_sec)} 只票反查不到板块（闸2 会判不通过）: {_no_sec}")
+    else:
+        print(f"    板块反查完成: {len(today)} 只全部命中")
     new_watched = []
     for code in sorted(today, key=lambda c: -float(today[c]['final_score'])):
         x = today[code]
@@ -151,6 +262,7 @@ def step2_rebuild_pool(scored, date, apply):
         p.update(name=x['name'], signal_type='pullback', status='waiting_pullback', mute=1,
                  final_score=float(x['final_score']), lock_score=float(x['lock_score']),
                  pos_score=float(x['pos_score']), shrink_score=float(x.get('shrink_score', 0)))
+        p['sectors'] = _sectors.get(str(code), [])
         L0, seg_low = x['L0'], x['seg_low']
         # ── 单笔风险自洽（1% 总资产预算）────────────────────────────────
         # 口径来自 skill first-board-pullback-scan §入池自洽校验 与
@@ -169,7 +281,12 @@ def step2_rebuild_pool(scored, date, apply):
         _risk = (_emax - _sl) * 100
         _status = 'waiting_pullback'
         if _risk > RISK_CAP:
-            _cand = round(RISK_CAP/100.0 + _sl, 3)
+            # ⚠ 必须 floor 不能 round（2026-12-14 实测踩坑）：
+            #   round(3.964562 + 30.749, 3) = 34.714 → 压后风险 396.50 > 上限 396.4562，
+            #   差 4 分钱被判不合规、step3 防御性剔除，TOP5 白掉一位（000799 酒鬼酒）。
+            #   floor 保证压完一定 ≤ 上限。
+            import math as _math
+            _cand = _math.floor((RISK_CAP/100.0 + _sl) * 1000) / 1000.0
             if _cand >= seg_low:
                 _emax = _cand
                 _risk = (_emax - _sl) * 100
@@ -213,23 +330,117 @@ def step2_rebuild_pool(scored, date, apply):
     stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
     shutil.copy2(HP, HP+'.bak.'+stamp+'_pre_workflow')
     hp['watched'] = new_watched
+    # 保留人工剔除黑名单（hp 是从磁盘读的，本就含该键；这里显式兜底，
+    #   防止将来有人改成新建 dict 时把黑名单冲掉）。
+    if _excluded:
+        hp = save_excluded(hp, sorted(_excluded))
     yaml_dump(hp, HP)
     print("    已写盘")
     return hp, new_watched
 
 
-def step3_replace_watchlist(scored, date, apply):
+def resolve_sectors(codes, cache_dir='/home/yu/.hermes/cache/scratch/cons'):
+    """反查股票所属板块（index constituents 逐板块扫）。
+
+    2026-12-14 实测踩坑：回马枪池 27 条 + 主池 TOP5 的 sectors 全是 []。
+      sectors 是买入时机四道闸的**闸 2 板块**的输入（buy_timing_check.py），
+      空 = 闸 2 恒不过 = 这些票永远被判「板块不支持」。
+      旧流程靠手工反查，现固化进 workflow，每天自动补。
+      坑：catalog 返回的 thscode 自带 .TI 后缀，拼接会变成 .TI.TI → 报错静默跳过。
+    """
+    import subprocess as _sp
+    import concurrent.futures as _cf
+    import glob as _glob
+    CLI = '/home/yu/.local/bin/hithink-finance'
+    cat_path = '/home/yu/.hermes/cache/scratch/ind_catalog.json'
+    if not os.path.exists(cat_path):
+        _sp.run([CLI, 'index', 'catalog', '--tag', 'industry',
+                 '--output', cat_path, '--format', 'json'],
+                capture_output=True, text=True, timeout=180)
+    try:
+        cat = yaml_load(cat_path)['data']['item']
+    except Exception:                                             # noqa: BLE001
+        cat = []
+    if not cat:
+        return {}
+    os.makedirs(cache_dir, exist_ok=True)
+
+    want = {str(c) for c in codes}
+    res = {c: [] for c in want}
+
+    def fetch(item):
+        """返回 (板块名, 成分代码列表)。"""
+        ths, nm = item['thscode'], item['name']
+        out = os.path.join(cache_dir, f'{ths}.json')
+        if not os.path.exists(out):
+            _sp.run([CLI, 'index', 'constituents', '--thscode', ths,
+                     '--output', out, '--format', 'json'],
+                    capture_output=True, text=True, timeout=90)
+        try:
+            its = (yaml_load(out).get('data') or {}).get('item') or []
+        except Exception:                                         # noqa: BLE001
+            return nm, []
+        codes_out = []
+        for x in its:
+            if isinstance(x, dict):
+                c = x.get('ticker') or x.get('code') or x.get('thscode')
+                if c:
+                    codes_out.append(str(c).split('.')[0])
+        return nm, codes_out
+
+    with _cf.ThreadPoolExecutor(max_workers=8) as ex:
+        for nm, codelist in ex.map(fetch, cat):
+            for c in want.intersection(codelist):
+                res[c].append(nm)
+    return res
+
+
+def short_expiry(date, n_days=10):
+    """短线票 expires_at = 扫描日往后 n 个交易日（跳过周末）。
+
+    2026-12-14 修正：原来硬编码 '2026-12-29'。12-14 → 12-29 是 11 个交易日，
+    超了 §5.5 短线口径的 10 交易日内；且换个扫描日这个值完全不变。
+    改为按扫描日动态算，weekday<5 才计数。
+    """
+    d = datetime.date.fromisoformat(str(date)[:10])
+    n = 0
+    while n < n_days:
+        d += datetime.timedelta(days=1)
+        if d.weekday() < 5:
+            n += 1
+    return d.isoformat()
+
+
+def step3_replace_watchlist(scored, date, apply, new_pool=None):
+    global RESOLVED_DATE
+    date = RESOLVED_DATE or date          # 'auto' → 真实交易日
     """主候选池：删旧回马枪票，加入今天TOP5。非回马枪票一律不动。
 
     2026-12-11 修正：unexecutable（一手风险超1%预算、压不动）的票**不进主池**。
       它连一手都超预算，不该有建仓推送资格；进主池等于给一只不能买的票发信号。
       跳过它后按 final_score 往下顺延，直到取满 TOPN 只可执行票。
       权威口径仍是 final_score 降序（skill 三个硬口径之一），只是加了「可执行」过滤。
+
+    2026-12-14 修正（DRY-RUN 与 APPLY 结果不一致）：本函数原来自己从磁盘重读
+      回马枪池（hp_by = yaml_load(HP)['watched']）。DRY-RUN 时 step2 没写盘，
+      磁盘上还是**旧池** → 今天新命中的票（不在旧池里）被当「不在回马枪池，跳过」，
+      TOP5 算错；APPLY 时 step2 已写盘，读到**新池** → TOP5 又不一样。
+      实测 12-14：DRY-RUN 说 TOP5 含 603897，apply 实际是 000799。
+      修法：优先用 step2 传进来的 new_pool（本次算出的新池），保证两步同源。
     """
-    hp = yaml_load(HP)
-    hp_by = {p['code']: p for p in hp['watched']}
+    if new_pool is None:
+        new_pool = yaml_load(HP)['watched']      # 兜底：单独调用 step3 时才走磁盘
+    hp_by = {p['code']: p for p in new_pool}
     # 先按 final_score 降序排，再跳过不可执行的，顺延取满 TOPN
     ranked = sorted(scored, key=lambda x: -float(x['final_score']))
+    # 2026-12-15：人工剔除黑名单 —— 老大点掉的票不进主池（跨天持久）。
+    #   与 step2 同源，避免「源池已排除但主池又写回来」。
+    _excluded = load_excluded()
+    if _excluded:
+        _before = len(ranked)
+        ranked = [x for x in ranked if str(x['code']).strip() not in _excluded]
+        if len(ranked) != _before:
+            print(f"    ⛔ 人工剔除黑名单排除 {_before - len(ranked)} 只（不进主池）")
     top5 = {}
     skipped_unexec = []
     # 已在持仓的票也不进主池候选（与下面的 _holding 同一口径，见下方说明）
@@ -268,7 +479,7 @@ def step3_replace_watchlist(scored, date, apply):
             'stop_loss_note': f"起涨点{h.get('confirm_low_floor')}下方3%；跌破=首板启动逻辑失效",
             'take_profit_1': h.get('take_profit_1'), 'take_profit_2': h.get('take_profit_2'),
             'take_profit_3': h.get('take_profit_3'), 'order_price': h.get('entry_max'),
-            'order_shares': 100, 'order_action': 'buy_on_pullback', 'expires_at': '2026-12-29',
+            'order_shares': 100, 'order_action': 'buy_on_pullback', 'expires_at': short_expiry(date),
             # 2026-12-11 老大定「没入选 TOP5 就不该发消息出来」→ 口径反转为：
             #   主池 TOP5（入选候选池）= 有推送资格，不静音；
             #   回马枪池其余票（非 TOP5）= 静默跟踪，不进任何通知通道。
@@ -465,8 +676,8 @@ def main():
     args = ap.parse_args()
     print(f"===== 回马枪工作流 {args.date} [{'APPLY' if args.apply else 'DRY-RUN'}] source={args.source} =====\n")
     scored = step1_scan(args.date, args.source)
-    step2_rebuild_pool(scored, args.date, args.apply)
-    step3_replace_watchlist(scored, args.date, args.apply)
+    hp, new_pool = step2_rebuild_pool(scored, args.date, args.apply)
+    step3_replace_watchlist(scored, args.date, args.apply, new_pool=new_pool)
     if args.apply:
         verify(scored, args.date)
     else:
