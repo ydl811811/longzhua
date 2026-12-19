@@ -37,6 +37,9 @@ POOL = os.path.expanduser("~/.hermes/stock-portfolio")
 WATCHED = os.path.join(POOL, "monitor_watched.yaml")
 ARCHIVE = os.path.join(POOL, "monitor_watched_archive.yaml")
 POSITIONS = os.path.join(POOL, "monitor_positions.yaml")
+# 2026-12-15：池无关的人工剔除清单 —— 老大点掉的票，治理脚本不得把它
+#   从观察池降级/搬回候选池。清单本体在 stock-portfolio/pool_exclusions.yaml。
+EXCLUSIONS = os.path.join(POOL, "pool_exclusions.yaml")
 
 MAX_ENTRIES = 18          # skill §1：候选池硬上限 18（2026-12-10 老大定，原 12）
 B1_ABOVE_PCT = 15.0       # 距触发位上沿 >15% → 参数失效（§3）
@@ -56,6 +59,26 @@ def sh_json(cmd, timeout=90):
 def load_yaml(path):
     with open(path, encoding="utf-8") as f:
         return yaml.safe_load(f) or {}
+
+
+def load_exclusions():
+    """读池无关的人工剔除清单（pool_exclusions.yaml）。返回 code 集合。
+
+    背景（2026-12-15）：老大把票移出候选池后，治理脚本若仍按「观察池里
+    有 → 搬回候选池」的逻辑走，等于把老大点掉的票又请回来。
+    """
+    if not os.path.exists(EXCLUSIONS):
+        return set()
+    try:
+        doc = load_yaml(EXCLUSIONS) or {}
+    except Exception:
+        return set()
+    out = set()
+    for x in doc.get("exclusions") or []:
+        c = x.get("code") if isinstance(x, dict) else x
+        if c:
+            out.add(str(c).strip())
+    return out
 
 
 def _history(code, market):
@@ -173,6 +196,17 @@ def main():
     DEFAULT_RULES = {"expire_hard": False, "expire_downgrade": True,
                      "break_hard": False, "break_downgrade": True}
 
+    # 2026-12-15：跳过人工剔除清单里的票。
+    #   老大点掉的票已由人工流程归档，不该再被治理脚本二次处理
+    #   （尤其不能被 B 类降级写进观察池 —— 那等于把老大点掉的票请回来）。
+    _excluded = load_exclusions()
+    if _excluded:
+        _skip = [x for x in w if str(x.get("code")).strip() in _excluded]
+        if _skip:
+            print(f"⛔ 跳过人工剔除清单 {len(_skip)} 只: "
+                  f"{[str(x.get('code')) for x in _skip]}")
+        w = [x for x in w if str(x.get("code")).strip() not in _excluded]
+
     for x in w:
         code = str(x["code"])
         name = x.get("name", "")
@@ -284,6 +318,41 @@ def main():
                         if d2 < C1_BELOW_PCT:
                             need = (float(emin) / float(px) - 1) * 100
                             report.append((x, px, d2, need, "距触发位过远，需上涨才触发"))
+
+                    # ── C2 锚点可满足性自检（2026-12-17 新增，源自 600900 两度复发）
+                    # pullback 的 cross_down 要求「昨收 ≥ entry_max 且今日跌破」：
+                    #   ① entry_max 贴昨收（±0.3%）→ 靠等号成立，脆弱边界，价一动就死锚
+                    #   ② entry_max 高于昨收 >1% → 现价已在触发位下方（非今日下穿），
+                    #      不反弹回上沿永不触发 → 死锚
+                    #   ③ 止损贴接货带下沿 / 在 20 日最低之上 → 先被扫（假止损）
+                    if str(x.get("signal_type") or "pullback") == "pullback":
+                        up = (float(emax) / float(px) - 1) * 100
+                        if -0.3 <= up <= 0.3:
+                            report.append((x, None, None, None,
+                                           f"C2 上沿 {emax} 贴昨收 {float(px):.2f}（{up:+.2f}%）→ "
+                                           f"触发靠等号，脆弱边界"))
+                        elif up > 1.0:
+                            report.append((x, None, None, None,
+                                           f"C2 上沿 {emax} 高于昨收 {float(px):.2f} {up:+.1f}% → "
+                                           f"现价已在触发位下方，非今日下穿，不反弹回上沿不触发"))
+                        sl = x.get("stop_loss")
+                        if sl and emin:
+                            gap = (float(emin) - float(sl)) / float(emin) * 100
+                            if gap < 0.3:
+                                report.append((x, None, None, None,
+                                               f"C2 止损 {sl} 距接货带下沿 {emin} 仅 {gap:.2f}% → 假止损"))
+                            try:
+                                rows = _history(code, x.get("market", "sz"))
+                                lows = [float(r[2]) for r in rows[-20:] if r[2]]
+                                if lows:
+                                    lw = min(lows)
+                                    # 止损与 20 日最低的距离 <1% → 贴得太近，一碰就扫
+                                    if abs(float(sl) / lw - 1) < 0.01:
+                                        report.append((x, None, None, None,
+                                                       f"C2 止损 {sl} 距 20 日最低 {lw:.2f} 仅 "
+                                                       f"{abs(float(sl) / lw - 1) * 100:.2f}% → 容易被扫（假止损）"))
+                            except Exception:
+                                pass
             except Exception:
                 pass
 
