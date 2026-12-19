@@ -36,6 +36,73 @@ def fetch_daily(code, market, n=320):
     return [(r[0], float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5])) for r in rows]
 
 
+def fetch_daily_ths_fund(code, market, n=320):
+    """ETF 兜底取数：同花顺 fund history（2026-12-15 实测补）。
+
+    为什么需要：腾讯 fqkline 对部分 ETF 返 HTTP 501（WAF）—— 159530 机器人ETF易方达
+    实测就是 501。取不到 → 脚本 continue → confirm_above（MA20）**静默停止刷新**，
+    冻结在入池那天的值，趋势闸失真。所以 ETF 必须有独立取数路径。
+    hithink-finance fund history --thscode 159530.SZ → data.item[] 结构
+    （date_ms/open_price/close_price/high_price/low_price/volume）
+    """
+    import subprocess
+    suffix = '.SH' if market == 'sh' else '.SZ'
+    # 近 3 年（hithink 的 history 窗口上限 10 年，取 3 年足够算 MA60 + 留余量）
+    end_ms = int(datetime.datetime.now().timestamp() * 1000)
+    start_ms = int((datetime.datetime.now() - datetime.timedelta(days=1100)).timestamp() * 1000)
+    p = subprocess.run(
+        ['hithink-finance', 'fund', 'history', '--thscode', f'{code}{suffix}',
+         '--start-ms', str(start_ms), '--end-ms', str(end_ms), '--format', 'json'],
+        capture_output=True, text=True, timeout=180)
+    d = json.loads(p.stdout)
+    if not d.get('ok'):
+        raise RuntimeError((d.get('error') or {}).get('message', 'fund history failed'))
+    rows = (d.get('data') or {}).get('item') or []
+    out = []
+    for r in rows:
+        ts = r.get('date_ms')
+        if not ts:
+            continue
+        day = datetime.datetime.fromtimestamp(ts / 1000).strftime('%Y-%m-%d')
+        out.append((day, float(r.get('open_price') or 0), float(r.get('close_price') or 0),
+                    float(r.get('high_price') or 0), float(r.get('low_price') or 0),
+                    float(r.get('volume') or 0)))
+    return out
+
+
+def fetch_daily_ths_stock(code, market, n=320):
+    """个股兜底取数：同花顺 market history-batch（2026-12-15 实测补）。
+
+    腾讯 fqkline 对部分标的返 HTTP 501（WAF）—— 实测 002270/002606/603305/000400
+    全部 501。取不到 → 脚本 continue → confirm_above 静默停止刷新，冻结在入池那天的值。
+    hithink-finance market history-batch --thscodes 002270.SZ → data.item[].item[]
+    （嵌套结构：外层是 thscode，内层才是 K 线）
+    """
+    import subprocess
+    suffix = '.SH' if market == 'sh' else '.SZ'
+    end_ms = int(datetime.datetime.now().timestamp() * 1000)
+    start_ms = int((datetime.datetime.now() - datetime.timedelta(days=1100)).timestamp() * 1000)
+    p = subprocess.run(
+        ['hithink-finance', 'market', 'history-batch', '--thscodes', f'{code}{suffix}',
+         '--start-ms', str(start_ms), '--end-ms', str(end_ms), '--format', 'json'],
+        capture_output=True, text=True, timeout=240)
+    d = json.loads(p.stdout)
+    if not d.get('ok'):
+        raise RuntimeError((d.get('error') or {}).get('message', 'market history-batch failed'))
+    items = (d.get('data') or {}).get('item') or []
+    out = []
+    for outer in items:
+        for r in (outer.get('item') or []):
+            ts = r.get('date_ms')
+            if not ts:
+                continue
+            day = datetime.datetime.fromtimestamp(ts / 1000).strftime('%Y-%m-%d')
+            out.append((day, float(r.get('open_price') or 0), float(r.get('close_price') or 0),
+                        float(r.get('high_price') or 0), float(r.get('low_price') or 0),
+                        float(r.get('volume') or 0)))
+    return out
+
+
 def ma(closes, n):
     if len(closes) < n:
         return None
@@ -70,13 +137,34 @@ def main():
         if not gate:
             continue
         market = it.get('market', 'sh')
+        # ETF 优先走同花顺 fund history（腾讯对部分 ETF 返 501）；
+        # 个股走腾讯 fqkline，失败再退回同花顺 market history-batch。
+        rows = None
+        is_etf = code.startswith(('15', '16', '51', '52', '56', '58', '59'))
         try:
-            rows = fetch_daily(code, market)
+            if is_etf:
+                rows = fetch_daily_ths_fund(code, market)
+            else:
+                rows = fetch_daily(code, market)
         except Exception as e:
-            print(f'[ERR] {code} 拉取失败: {e}')
+            print(f'[ERR] {code} 主源拉取失败（{e}），换源重取')
+            try:
+                rows = (fetch_daily_ths_fund(code, market) if is_etf
+                        else fetch_daily_ths_stock(code, market))
+            except Exception as e2:
+                print(f'[ERR] {code} 兜底源也失败: {e2}')
+                continue
+        if not rows:
+            print(f'[ERR] {code} 取不到日线')
             continue
-        # 当日 bar 只用于展示；均线一律用「已收盘」的日线（今日若未收盘则剔除）
-        rows = [r for r in rows if r[0] < today] or rows
+        # 均线一律用「已收盘」的日线。
+        # ⚠ 15:10 的 cron 跑时当日 bar 已收盘完成（15:00 收盘），**必须含当日**——
+        #   剔掉当日会让 MA 少一天、算出来的值系统性偏一个交易日
+        #   （实测 2026-12-15 159530：含当日 MA20=1.2412，剔当日=1.2355）。
+        #   只有盘中/盘前跑时才剔当日（bar 未完成，用它算 MA 会被盘中插针带偏）。
+        # 判据：当前时间 >= 15:00 视为当日已收盘。
+        if datetime.datetime.now().hour < 15:
+            rows = [r for r in rows if r[0] < today] or rows
         closes = [r[2] for r in rows]
         snap = {}
         for n in (5, 10, 20, 30, 60):
