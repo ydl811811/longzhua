@@ -1367,6 +1367,97 @@ def in_tail_window(now=None):
     return (now or datetime.now()).time() >= TAIL_CONFIRM_FROM
 
 
+# ─── 量能归一（减仓档放量闸用，2026-12-15）───────────────────────────────
+# 量能归一 = 今日累计手数 ÷ 已过交易分钟 ÷ (20 日均量手数 ÷ 240)
+# 单位：腾讯分时与日 K 的 volume 都是「手」；hithink 的 volume 是「股」（÷100 才是手）。
+# 盘中拿「累计量 ÷ 已过分钟」比全天量，会把上午半天当成全天 → 必然低估，故按分钟归一。
+_CUMVOL_CACHE_FILE = os.path.expanduser('~/.hermes/cache/cumvol_cache.json')
+_VOL20_CACHE_FILE = os.path.expanduser('~/.hermes/cache/vol20_cache.json')
+
+
+def trading_minutes_elapsed(now=None):
+    """已过交易分钟数（9:30-11:30 + 13:00-15:00 = 240 分钟/日）。
+
+    午休不计入。用于把「今日累计量」折算成「每分钟量」再对标日均量。
+    """
+    now = now or datetime.now()
+    t = now.time()
+    mins = 0
+    if t >= A_SH_MORNING_OPEN:
+        end = min(t, A_SH_MORNING_CLOSE)
+        mins += (end.hour * 60 + end.minute) - (A_SH_MORNING_OPEN.hour * 60 + A_SH_MORNING_OPEN.minute)
+    if t >= A_SH_AFTER_OPEN:
+        end = min(t, A_SH_AFTER_CLOSE)
+        mins += (end.hour * 60 + end.minute) - (A_SH_AFTER_OPEN.hour * 60 + A_SH_AFTER_OPEN.minute)
+    return max(0, mins)
+
+
+def get_cum_volume(code, market='sz'):
+    """今日累计量(手) / 累计额(元)，取自腾讯分时接口。取不到返回 (None, None)。
+
+    分时第 3、4 列是**累计**值（HHMM price cum_vol cum_amt），量单位手、额单位元。
+    """
+    code = str(code)
+    prefix = 'sh' if market == 'sh' else 'sz'
+    url = f'https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={prefix}{code}'
+    try:
+        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            d = json.loads(resp.read().decode('utf-8', 'ignore'))
+        rows = ((d.get('data') or {}).get(f'{prefix}{code}') or {}).get('data', {}).get('data') or []
+        if not rows:
+            return None, None
+        last = rows[-1].split()
+        return float(last[2]), float(last[3])
+    except Exception:
+        return None, None
+
+
+def get_vol20(code, market='sz'):
+    """近 20 个已完成交易日的日均量（手），当日缓存。
+
+    取数用腾讯前复权日 K（ETF/个股/指数通吃，不依赖 CLI 认证）。
+    单位核对：腾讯日 K volume = 手；已与 hithink market history（股）÷100 对过，
+    两者一致（实测 600728 20 日均量 552,939 手）。
+    """
+    code = str(code)
+    today = datetime.now().strftime('%Y%m%d')
+    cache = {}
+    try:
+        with open(_VOL20_CACHE_FILE) as f:
+            cache = json.load(f)
+    except Exception:
+        cache = {}
+    hit = cache.get(code) or {}
+    if hit.get('date') == today:
+        return hit.get('vol20')
+
+    prefix = 'sh' if market == 'sh' else 'sz'
+    url = (f'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get'
+           f'?param={prefix}{code},day,,,40,qfq')
+    try:
+        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            d = json.loads(resp.read().decode('utf-8', 'ignore'))
+        node = (d.get('data') or {}).get(f'{prefix}{code}') or {}
+        arr = node.get('qfqday') or node.get('day') or []
+        # 剔除今日未完成 bar（日期格式 YYYY-MM-DD）
+        rows = [r for r in arr if str(r[0]) < datetime.now().strftime('%Y-%m-%d')]
+        vols = [float(r[5]) for r in rows[-20:]]
+        vol20 = round(sum(vols) / len(vols)) if vols else None
+    except Exception:
+        vol20 = None
+
+    cache[code] = {'date': today, 'vol20': vol20}
+    try:
+        os.makedirs(os.path.dirname(_VOL20_CACHE_FILE), exist_ok=True)
+        with open(_VOL20_CACHE_FILE, 'w') as f:
+            json.dump(cache, f, indent=2)
+    except Exception:
+        pass
+    return vol20
+
+
 def check_position(code, name, market, cfg, state):
     """持仓：止损 / 观察线 / TP1-3 / 补仓位"""
     name = f'{name}({code})'   # 老大要求：预警信息一律带代码
@@ -1454,6 +1545,63 @@ def check_position(code, name, market, cfg, state):
             state = state_mark(state, code, tier)
             return msg, state
 
+    # ── 2c. 收盘减仓线（2026-12-15 移到 2a/2b 之前 + 加放量闸）────────────
+    # ① 位置前移的原因：减仓档是「动仓」tier，优先级高于 2a/2b 的「只提醒」。
+    #    原来排在它们后面时，价格一旦跌破减仓线会先被 alert_drop_pct 吃掉并
+    #    return（顺序 return 语义），减仓档永远轮不到 —— 规则写在台账里也不生效。
+    #    600728 实测：warn_line 4.37 / alert_drop_pct −3.9%（对应 4.334）都高于
+    #    减仓线 4.34 → 不前移则 4.34 以下必被 2a 拦截。
+    # ② reduce_after：判减仓的时间窗起点，默认 '1450'（收盘确认口径）。
+    #    600728 老大指定 '1430'（14:30 看一次）。
+    # ③ reduce_vol_min：放量闸（量能归一倍数下限）。规则必须可执行 ——
+    #    「破位且放量才减仓」只写进 YAML 而代码不校验 = 空转。
+    #    量能归一 = 今日累计手数 ÷ 已过交易分钟 ÷ (20 日均量手数 ÷ 240)。
+    red = cfg.get('reduce_below')
+    if red is not None:
+        win = str(cfg.get('reduce_after') or '1450')
+        if datetime.now().strftime('%H%M') >= win:
+            warn_l = cfg.get('warn_line')
+            wl_txt = ''
+            if warn_l:
+                wl_txt = (f' | 预警线 {warn_l}'
+                          + ('已破' if down_price <= float(warn_l) else '未破'))
+            vol_ok = True
+            vol_txt = ''
+            vol_min = cfg.get('reduce_vol_min')
+            if vol_min is not None:
+                cum_vol, cum_amt = get_cum_volume(code, market)
+                vol20 = get_vol20(code, market)
+                elapsed = trading_minutes_elapsed()
+                if cum_vol and vol20 and vol20 > 0 and elapsed > 0:
+                    ratio_now = (cum_vol / elapsed) / (vol20 / 240.0)
+                    vol_ok = ratio_now >= float(vol_min)
+                    vol_txt = (f' | 量能归一 {ratio_now:.2f}'
+                               f'（{cum_vol:.0f}手/{elapsed}分钟 ÷ 20日均量{vol20:.0f}手/240分钟，'
+                               f'闸 ≥{float(vol_min):g}）')
+                else:
+                    vol_ok = False
+                    vol_txt = ' | 量能数据缺失，无法校验放量闸 → 本次不触发减仓'
+            if price <= float(red):
+                if not vol_ok:
+                    # 量能闸没过：单独 tier（不占用 reduce_close），量能后补上来仍能触发
+                    tier = 'reduce_vol_miss'
+                    if state_should_trigger(state, code, tier) and state_first_today(state, code, tier):
+                        msg = (f'🔻 {name} 跌破减仓线 {float(red):g}，但放量闸未满足{vol_txt}'
+                               f'{wl_txt} → 本次不减仓，继续守硬止损 {eff_sl}。')
+                        send_feishu(msg, '🔻')
+                        state = state_mark(state, code, tier)
+                        return msg, state
+                else:
+                    tier = 'reduce_close'
+                    if state_should_trigger(state, code, tier) and state_first_today(state, code, tier):
+                        half = int(cfg.get('reduce_shares') or (int(cfg.get('shares') or 0) // 2))
+                        msg = (f'🔻 {name} 尾盘跌破减仓线！现价{price:.3f} ≤ {float(red):g}'
+                               f'（{win} 起判，现价≈收盘价）{vol_txt}{wl_txt}，'
+                               f'建议减仓 {half} 份；剩余继续守硬止损 {eff_sl}。')
+                        send_feishu(msg, '🔻')
+                        state = state_mark(state, code, tier)
+                        return msg, state
+
     # 2a. 日内跌幅预警（2026-11-25 新增，事件型：当日首次触发推一次）
     # 背景：159516 11/25 低开一路杀到 -4.47%，台账只有 stop_loss 0.455 一条线，
     #       跌幅再大也「不构成触发」→ 老大全天收不到任何提醒，以为没监控。
@@ -1484,23 +1632,6 @@ def check_position(code, name, market, cfg, state):
             state = state_mark(state, code, tier)
             return msg, state
 
-    # 2c. 收盘减仓线（2026-11-25 新增，收盘确认型）
-    # 背景：159516 我在对话里给了「收盘 < 0.487 减半」，但这条规则从未落进台账 →
-    #   当天收 0.470（-8.74%）跌破减仓线，脚本全程沉默，老大问「为什么没提醒减仓」。
-    # 教训：对话里的价位规则 = 不存在。凡是我嘴上说过的线，必须落成字段。
-    # 语义 = 只在 14:50 之后用「现价（≈收盘价）」判断，避免盘中插针误触发；
-    #        未执行则每日重推一次（state 每交易日重置），执行后请把字段删掉。
-    red = cfg.get('reduce_below')
-    if red is not None and datetime.now().strftime('%H%M') >= '1450' and price <= float(red):
-        tier = 'reduce_close'
-        if state_should_trigger(state, code, tier) and state_first_today(state, code, tier):
-            half = int(cfg.get('reduce_shares') or (int(cfg.get('shares') or 0) // 2))
-            msg = (f'🔻 {name} 收盘跌破减仓线！现价{price:.3f} ≤ {float(red):g}（收盘确认口径），'
-                   f'建议减仓 {half} 份；剩余继续守硬止损 {eff_sl}。')
-            send_feishu(msg, '🔻')
-            state = state_mark(state, code, tier)
-            return msg, state
-
     # 3. TP 触达（v3 schema 优先，老 schema fallback）
     # ── 2026-11-04 新增：T+1 可卖性校验（老大纠正「今天刚买，应该无法卖出」）──
     # A 股 ETF 买入当日不可卖。若全部筹码都是今日买入 → 今日 TP 不可执行，
@@ -1521,7 +1652,14 @@ def check_position(code, name, market, cfg, state):
         #   → TP1/TP2/TP3 三档全部作废；若不跳过，明天会再次推「请确认卖出」）
         if status in ('cleared', 'done', 'suspended', 'not_executed_by_owner'):
             continue
-        if target and up_price >= float(target):
+        # ── 2026-12-17 老大定：TP 判据为「检查时现价触达」，去掉当日最高口径 ──────
+        # 旧口径 up_price = max(现价, 当日最高)：当日最高一摸到档位，之后每轮
+        # （cron 5 分钟）都成立 → 600990 TP1 16.09 / 当日最高 16.34 全天反复推
+        # 「请确认卖出 100 份」，即使现价已回落。
+        # 老大要求：只要当前价格符合条件（检查时现价 ≥ 档位）就触发预警；现价在
+        # 档位上方时每轮都推（不加当日一次限制），现价回落到档位下方即停。
+        # 代价：盘中瞬间冲高若未被采样会漏报 —— 老大明确接受。
+        if target and price >= float(target):
             tier = f"tp{tp_item['level']}"
             if state_should_trigger(state, code, tier):
                 reduce_shares = tp_item.get('shares', 0)
@@ -1529,12 +1667,10 @@ def check_position(code, name, market, cfg, state):
                     reduce_shares = round(cfg.get('shares', 0) / 3)
                 # v3 schema 走 reduction_shares（clear shared state）
                 emoji = '🟢' if tp_item.get('level', 1) <= 2 else '⭐'
-                # 触发价标注：现价未达但当日最高已达时，文案用当日最高并注明来源，
-                # 避免老大看到「现价 1.147 ≥ 目标 1.154」这种自相矛盾的表述。
-                if up_price > price:
-                    px_txt = f'当日最高 {up_price:.3f}'
-                else:
-                    px_txt = f'现价 {price:.3f}'
+                # 触发价标注：判据是现价，当日最高只作参考附注（避免误读为「现价已达标」）
+                px_txt = f'现价 {price:.3f}'
+                if day_high and day_high > price:
+                    px_txt += f'（当日最高 {day_high:.3f}）'
                 # ── T+1 校验：可卖份数不足 → 不推「请确认卖出」，改推明日执行 ──
                 if reduce_shares and reduce_shares > sellable_shares:
                     msg = (f'{emoji} {name} 触及TP{tp_item["level"]}！{px_txt} ≥ {target}，'
@@ -1881,8 +2017,9 @@ def check_watched(code, name, market, cfg, state):
             if not okp:
                 return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 已达评估位，{pmsg}')
             if state_should_trigger(state, code, tier):
-                msg = (f'✅ {name} 达到建仓评估位！{_lbl_up} ≥ {trigger_price:g}，'
-                       f'五档比{ratio:.2f}')
+                msg = f'✅ {name} 达到建仓评估位！{_lbl_up} ≥ {trigger_price:g}'
+                if rmn:
+                    msg += f'，五档比{ratio:.2f}'
                 if sl: msg += f'，止损{sl}'
                 msg += '，请确认建仓' if not observe_only else '，（观察位触达，不构成下单指令）'
                 return _emit(tier, msg)
@@ -1891,6 +2028,24 @@ def check_watched(code, name, market, cfg, state):
     # reversal 型：反弹站回 entry_max（穿越语义：昨收在下方 → 今日上穿）
     if sig_type == 'reversal':
         if cross_up and ratio >= rmn:
+            # ── 2026-12-18 新增「现价必须在触发位上方」闸（老大点头）────────────
+            # 问题：reversal 用 up_price（= max(现价, 当日最高)）判穿越，
+            #   但确认闸全部按**现价**算（收盘位置/量比/站上 MA 等）。
+            #   于是「09:30 冲过 12.89 一次、之后回落到 12.82」这种日内假上穿，
+            #   靠当日最高仍能放行 → 09:56 推出一条现价根本不在触发位上方的建仓指令。
+            #   实例：603305 旭升集团 2026-12-18，09:56 推「当日最高 12.970 上穿 12.89」，
+            #   而 10:05 实测现价 12.84（在触发位下方）、收盘位置 50%（闸门需 ≥55%）。
+            #   pullback 分支早就有这道闸（「现价必须仍在接货区」），reversal 缺，
+            #   两边口径不一致 —— 同一份台账两套语义，属系统性缺陷。
+            # 修法：reversal 放行前要求 **现价 ≥ 触发位**（用现价，不用极值）。
+            #   与 pullback 的接货区闸对称：pullback 要求现价在接货区内，
+            #   reversal 要求现价在触发位上方。
+            # 影响面：所有 reversal 型候选（159865/002270/603305/159766/513180 等）。
+            if price < trigger_price - 1e-9:
+                state_pending_clear(state, code)
+                return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 已上穿{trigger_price:g}，'
+                        f'但现价已回落至触发位下方（现价 {price:.3f} < {trigger_price:g}），'
+                        f'不构成建仓触发（当日最高 {up_price:.3f} 仅留痕）')
             ok, missing, sr_detail = _confirm_gate(cfg, data, price, day_low)
             if not ok:
                 state_pending_clear(state, code)
@@ -1901,8 +2056,9 @@ def check_watched(code, name, market, cfg, state):
             if not okp:
                 return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 条件已满足，{pmsg}')
             if state_should_trigger(state, code, tier):
-                msg = (f'✅ {name} 反弹确认！{_lbl_up}上穿{trigger_price:g}，'
-                       f'五档比{ratio:.2f}')
+                msg = f'✅ {name} 反弹确认！{_lbl_up}上穿{trigger_price:g}'
+                if rmn:
+                    msg += f'，五档比{ratio:.2f}'
                 if sl: msg += f'，止损{sl}'
                 if sr_detail: msg += f'，{sr_detail}'
                 msg += '，请确认建仓' if not observe_only else '，（观察位触达，不构成下单指令）'
@@ -1944,10 +2100,16 @@ def check_watched(code, name, market, cfg, state):
         if not okp:
             return (f'{name} {price:.2f}({data["chg_pct"]:+.2f}%) 条件已满足，{pmsg}')
         if state_should_trigger(state, code, tier):
-            msg = (f'✅ {name} 建仓信号！{_lbl_down}下穿{trigger_price:g}，'
-                   f'五档比{ratio:.2f}')
+            # 2026-12-17 修：个股五档比闸已失效（rmn=0），文案不再印「五档比 0.99」
+            # —— 600900 信号里出现 0.99 < ratio_min 1.0 仍触发，看着像闸坏了。
+            msg = f'✅ {name} 建仓信号！{_lbl_down}下穿{trigger_price:g}'
+            if rmn:
+                msg += f'，五档比{ratio:.2f}'
             if sl: msg += f'，止损{sl}'
             if sr_detail: msg += f'，{sr_detail}'
+            _op, _osh = cfg.get('order_price'), cfg.get('order_shares')
+            if _op and _osh:
+                msg += f'，参考挂单 {float(_op):g}×{int(_osh)}股'
             msg += '，请确认建仓' if not observe_only else '，（观察位触达，不构成下单指令）'
             return _emit(tier, msg)
     if cross_down and price > trigger_price:
