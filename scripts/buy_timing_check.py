@@ -91,29 +91,107 @@ def market_gate():
     return out
 
 
-def sector_rank():
-    """全部板块 → {名称: (涨幅%, 排名, 总数)}。"""
-    tag = datetime.now().date().isoformat()
-    f = os.path.join(CACHE, f"sectors_{tag}.json")
-    if os.path.exists(f):
-        return json.load(open(f))
+def _sector_codes():
+    """全市场板块 thscode 列表（90 行业 881* + 390 概念 884*/885*）。"""
     items = []
     for t in ("industry", "cn_concept"):
         d = sh_json(f"hithink-finance index catalog --tag {t} --format json")
         if not d:
             continue
-        got = d["data"]["item"]
+        got = (d.get("data") or {}).get("item") or []
         if t == "industry":
             got = [x for x in got if x["thscode"].startswith("881")]
         items += got
-    codes = [x["thscode"] for x in items]
-    name_of = {x["thscode"]: x["name"] for x in items}
-    chg = {}
-    for i in range(0, len(codes), 100):
-        batch = codes[i:i + 100]
-        d = sh_json("hithink-finance index snapshot --thscodes {} --format json".format(",".join(batch)))
+    return items
+
+
+def _sector_prev_chg(codes):
+    """上一交易日各板块涨幅 % —— 口径：上一交易日收盘价 vs 再上一交易日收盘价。
+
+    2026-12-22 修（根因）：原实现用 `index snapshot` 的 `price_change_ratio_pct`，
+    盘前 09:00 跑的时候该字段**对 480 个板块全部返回 0** —— 不是接口挂了，
+    是盘前时段「当日尚未开盘」→ last_price == prev_price → 涨幅必然是 0。
+    于是 chg 全 0 → `sorted(key=-chg)` 退化成稳定排序 → 排名变成「板块在
+    catalog 里的原始顺序」（人形机器人 445/480、减速器 399/480 全是这么来的），
+    盘前闸 2 因此给 5 只票贴了假的「板块不够强 → 不买」。
+
+    修法：盘前要的是**已经收完的上一交易日**涨幅，该数据在日线里，
+    用 `index history-batch` 取最近 20 个交易日、排除当日未完成的那根，
+    再取倒数第二个交易日算涨幅。
+    - 批量上限：`--thscodes` / `--codes-file` 都最多 10 个 token
+      （实测 20 个即报 "thscodes accepts at most 10 raw tokens"），故 10 个一批。
+    - 全量 480 个板块实测约 22s（盘前跑得动）。
+    - 排除当日那根很关键：盘中该 bar 会实时刷新（今日 10:16 实测
+      885431.TI 的当日 bar close=3939.264），不排除会让「昨日涨幅」在
+      盘中变成「今日涨幅」，口径漂移且不可复现。
+    """
+    now = int(time.time() * 1000)
+    start_ms = now - 20 * 86400000
+    today = datetime.now().date()
+    hist = {}
+    for i in range(0, len(codes), 10):
+        batch = codes[i:i + 10]
+        tmp = os.path.join(CACHE, "_hb_codes.txt")
+        with open(tmp, "w") as fh:
+            fh.write("\n".join(batch))
+        d = sh_json(f"hithink-finance index history-batch --codes-file {tmp} "
+                    f"--start-ms {start_ms} --end-ms {now} --format json")
         for it in (d or {}).get("data", {}).get("item", []) or []:
-            chg[it["thscode"]] = it.get("price_change_ratio_pct") or 0
+            hist[it.get("thscode")] = it.get("item") or []
+    if not hist:
+        return None, None
+    # 只保留「已收盘」的交易日：剔除当日 bar（本地时区日期 == 今天）
+    done = {}
+    for c, bars in hist.items():
+        keep = [b for b in bars
+                if b.get("date_ms") and b.get("close_price")
+                and datetime.fromtimestamp(b["date_ms"] / 1000).date() < today]
+        if keep:
+            done[c] = keep
+    if not done:
+        return None, None
+    all_dates = sorted({b["date_ms"] for bars in done.values() for b in bars})
+    if len(all_dates) < 2:
+        return None, None
+    last_ms, prev_ms = all_dates[-1], all_dates[-2]
+    chg = {}
+    for c, bars in done.items():
+        m = {b["date_ms"]: b.get("close_price") for b in bars}
+        if last_ms in m and prev_ms in m and m.get(prev_ms):
+            chg[c] = (m[last_ms] / m[prev_ms] - 1) * 100
+    return chg, (last_ms, prev_ms)
+
+
+def sector_rank():
+    """全部板块 → {名称: {chg, rank, total}}。取数失败时返回 None（不静默放行）。
+
+    ⚠️ 2026-12-22：任何「全部 chg 都等于 0」的返回值都判定为取数失败 ——
+    480 个板块同时涨幅为 0 在真实市场里不可能出现，那是接口返回缺字段的表现。
+    宁可让闸 2 显式报「板块数据不可用」，也不能用假排名否决掉能做的票。
+    """
+    tag = datetime.now().date().isoformat()
+    f = os.path.join(CACHE, f"sectors_{tag}.json")
+    if os.path.exists(f):
+        try:
+            cached = json.load(open(f))
+            vals = [v.get("chg", 0) for v in (cached or {}).values()]
+            # 缓存本身可能是旧的坏数据（全 0）→ 丢弃重算
+            if cached and vals and any(abs(v) > 1e-9 for v in vals):
+                return cached
+        except Exception:
+            pass
+    items = _sector_codes()
+    if not items:
+        return None
+    codes = [x["thscode"] for x in items]
+    name_of = {x["thscode"]: x.get("name", x["thscode"]) for x in items}
+    chg, _dates = _sector_prev_chg(codes)
+    if not chg or len(chg) < len(codes) * 0.8:
+        return None
+    vals = list(chg.values())
+    if not any(abs(v) > 1e-9 for v in vals):
+        # 全部为 0 → 取数失败，绝不拿它排序
+        return None
     ranked = sorted(((name_of.get(c, c), v) for c, v in chg.items()), key=lambda x: -x[1])
     total = len(ranked)
     out = {name: {"chg": round(v, 2), "rank": i + 1, "total": total}
@@ -232,8 +310,16 @@ def main():
         md += ["## 闸 1 · 大盘", "未取到上证数据，按半仓处理"]
 
     # ── 闸 2
-    md += ["", "## 闸 2 · 板块强度（昨日全市场排名）", "",
-           "| 候选 | 板块 | 昨日涨幅 | 排名 | 判定 |", "|---|---|---|---|---|"]
+    md += ["", "## 闸 2 · 板块强度（上一交易日全市场排名）", ""]
+    if ranks is None:
+        # 2026-12-22：取数失败时**不能**拿假排名否决票，也不能静默放行。
+        # 显式报「不可用」→ 闸 2 按不否决处理（其它三闸仍然生效），并写进结论提醒。
+        md += ["> ⚠️ **板块数据不可用**：全市场 480 个板块涨幅取数失败，本次不做板块强度否决。"
+               "（修的是假排名 —— 旧实现把接口返回的 0 当真实涨幅排序，给 5 只票贴了假的"
+               "「板块不够强」）", ""]
+        md += ["| 候选 | 板块 | 昨日涨幅 | 排名 | 判定 |", "|---|---|---|---|---|"]
+    else:
+        md += ["| 候选 | 板块 | 昨日涨幅 | 排名 | 判定 |", "|---|---|---|---|---|"]
     gate2 = {}
     for x in w:
         code = str(x["code"])
@@ -244,14 +330,32 @@ def main():
                       f"⏭ ETF 成分分散，跳过单板块判定 |")
             gate2[code] = True          # ETF 不因板块否决
             continue
+        if ranks is None:
+            # 板块数据不可用 → 不否决（但结论段会显式提示），不能用假排名
+            md.append(f"| {code} {x.get('name','')} | {'/'.join(secs) or '—'} | — | — | "
+                      f"❔ 板块数据不可用，不做否决 |")
+            gate2[code] = None
+            continue
         best = None
+        # 2026-12-22 修：精确同名匹配**整体**优先于模糊包含。
+        #   旧逻辑（取最短名 / 各板块混排取最靠前）会让次要板块覆盖主板块：
+        #   600900 长江电力 sectors=[电力,水电,公用事业]，
+        #   精确的「电力」(+0.21%, 461/480) 被模糊命中「雅下水电概念」
+        #   (+1.58%, 338/480) 顶掉 —— 报出的板块名与这只票的实际行业不符。
+        #   口径：先收集所有**精确同名**命中；一个都没有时才退回模糊包含。
+        #   （与 stock_monitor.py 的 sector_rank_gate 2026-12-07 修法一致，
+        #     但更严：这里是「精确组」整体优先于「模糊组」。）
+        exact_hits, fuzzy_hits = [], []
         for s in secs:
-            hits = [(n, v) for n, v in ranks.items() if s in n or n in s]
-            if hits:
-                # 取最短匹配名：「消费」优先命中「消费」而不是「消费电子概念」
-                n, v = min(hits, key=lambda kv: (len(kv[0]), kv[1]["rank"]))
-                if not best or v["rank"] < best[1]["rank"]:
-                    best = (n, v)
+            ex = [(n, v) for n, v in ranks.items() if n == s]
+            if ex:
+                exact_hits += ex
+            else:
+                fuzzy_hits += [(n, v) for n, v in ranks.items() if s in n or n in s]
+        hits = exact_hits or fuzzy_hits
+        if hits:
+            # 同组内取排名最靠前的（scope=any 语义：任一板块够强即可）
+            best = min(hits, key=lambda kv: kv[1]["rank"])
         if not best:
             md.append(f"| {x['code']} {x.get('name','')} | {'/'.join(secs) or '—'} | — | — | ❓ 无匹配 |")
             gate2[x["code"]] = None
@@ -342,12 +446,18 @@ def main():
             continue
 
         # zone == in：正常给四档
-        md.append(f"| 低开/平开 ≤+1% | ≤ {prev*1.01:.3f} | "
-                  f"{'9:30-9:45 直接买' if ok2 else '不买（板块不够强）'} |")
+        # 2026-12-22：ok2 有三态 —— True(板块达标) / False(板块不够强) / None(板块数据不可用)。
+        # None 时不能写「不买（板块不够强）」——那是把取数失败说成板块弱，属于假否决。
+        if ok2 is None:
+            act_flat = "9:30-9:45 可买（板块数据不可用，未验板块）"
+            act_mid = "只做主线支撑，半仓（板块未验）"
+        else:
+            act_flat = "9:30-9:45 直接买" if ok2 else "不买（板块不够强）"
+            act_mid = "只做主线支撑，半仓" if ok2 else "放弃"
+        md.append(f"| 低开/平开 ≤+1% | ≤ {prev*1.01:.3f} | {act_flat} |")
         md.append(f"| 高开 1~3% | {prev*1.01:.3f}–{prev*1.03:.3f} | "
                   f"挂 {emax} 等回踩，14:30 不回踩放弃 |")
-        md.append(f"| 高开 3~5% | {prev*1.03:.3f}–{prev*1.05:.3f} | "
-                  f"{'只做主线支撑，半仓' if ok2 else '放弃'} |")
+        md.append(f"| 高开 3~5% | {prev*1.03:.3f}–{prev*1.05:.3f} | {act_mid} |")
         md.append(f"| **高开 >5%** | > {prev*1.05:.3f} | **放弃，不追** |")
         md.append("")
 
@@ -373,8 +483,12 @@ def main():
     ready, wait, broken = [], [], []
     for idx, x in enumerate(w):
         st = states.get(idx)
-        if not st or not gate2.get(x["code"]):
+        if not st or gate2.get(x["code"]) is False:
+            # 闸 2 明确判否（板块不够强）→ 不进「今日可执行」
             continue
+        if gate2.get(x["code"]) is None and ranks is None:
+            # 板块数据不可用 → 不因板块否决，但必须显式标注「未验板块」
+            pass
         zn = zone(x, st)
         tag = f"{x['code']} {x.get('name','')}"
         if x.get("pool_tag") == "huimaqiang":
