@@ -123,14 +123,29 @@ def main() -> int:
     rnd = args.round
 
     # v1 读灵爪提案 v1；v2 读提案 v2（周六 10:00 灵爪出）
+    # 裁决 121/122/123 后 W52 交付物命名为「周复盘主稿」而非「周复盘提案」，
+    # 查找模式必须同时覆盖两套命名，否则会误报 NO_PROPOSAL（假阴性）。
     pattern = f"lingzhua_tianshi_周复盘提案_{week}_{rnd}_*.md"
+    matched_pattern = pattern
     files = ssh_ls(pattern)
     if not files and rnd == "v2":
         # v2 可能沿用 v1 文件名带 v2；找不到再退回 v1
         files = ssh_ls(f"lingzhua_tianshi_周复盘提案_{week}_v1_*.md")
+        matched_pattern = f"lingzhua_tianshi_周复盘提案_{week}_v1_*.md"
+    if not files:
+        # 交付物改名「周复盘主稿」：v2 优先取带 v2 的主稿，否则取本周主稿
+        matched_pattern = f"lingzhua_tianshi_周复盘主稿_{week}_*v2_*.md"
+        files = ssh_ls(matched_pattern)
+    if not files:
+        matched_pattern = f"lingzhua_tianshi_周复盘主稿_{week}_*.md"
+        files = ssh_ls(matched_pattern)
+    if not files:
+        # 附页也可能是回应载体（含 A/B 预案与事实标注）
+        matched_pattern = f"lingzhua_tianshi_附页_*{week}*.md"
+        files = ssh_ls(matched_pattern)
 
     print(f"# 周复盘反方 {rnd}｜周次 {week}｜生成时间 {now:%Y-%m-%d %H:%M:%S}")
-    print(f"# 查找模式: {pattern}｜命中 {len(files)} 个")
+    print(f"# 查找模式: {matched_pattern}｜命中 {len(files)} 个｜全部命中: {files}")
 
     if not files:
         print()
