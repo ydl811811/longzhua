@@ -28,7 +28,7 @@ import subprocess
 import sys
 import time
 import urllib.request
-from datetime import datetime
+from datetime import datetime, time as dtime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -232,14 +232,116 @@ def atr14(klines):
 STALE_DIST_MAX = 0.08   # 现价距最近触发位超过 8% → 条件过期，判 STALE
 
 
+def _trading_minutes_elapsed(now=None):
+    """已过交易分钟数（9:30-11:30 + 13:00-15:00 = 240 分钟/日），午休不计入。
+
+    与 stock_monitor.py 的 trading_minutes_elapsed 同口径（不复用 import：
+    本脚本刻意保持自包含，不 import stock_monitor —— 后者 import 时会 monkeypatch
+    socket.getaddrinfo，在 kernel 里 import 两次就 RecursionError）。
+    """
+    now = now or datetime.now()
+    t = now.time()
+    mins = 0
+    if t >= dtime(9, 30):
+        end = min(t, dtime(11, 30))
+        mins += (end.hour * 60 + end.minute) - (9 * 60 + 30)
+    if t >= dtime(13, 0):
+        end = min(t, dtime(15, 0))
+        mins += (end.hour * 60 + end.minute) - (13 * 60)
+    return max(0, mins)
+
+
+def _intraday_vol_ratio(code, market, vols_hist):
+    """盘中量比：当日累计量按已过交易分钟折算，再对标 20 日均量。
+
+    ⚠️ 2026-12-22 修（口径 bug）：原实现用「当日累计量 ÷ 20 日全天均量」，
+    盘中必然偏低 —— 10:00 只过了 1/4 的交易时间，累计量天然只有全天的 1/4。
+    结果：量比条件（volume_ratio_min≥1.0）在盘中几乎永远判不通过，
+    观察池里靠量比确认的票整天判 NEAR。实测 603876 10:41 累计 120,288 手 /
+    20 日均量 182,807 手 = 0.66（判否），按分钟折算全日 ≈ 400,960 手 = 2.19 倍
+    —— 实际是明显放量，判定完全反了。
+
+    口径（与 stock_monitor.py 的 reduce_vol_min 闸一致）：
+        折算全日量 = 当日累计量 ÷ 已过分钟 × 240
+        量比 = 折算全日量 ÷ 20 日均量
+    收盘后（已过分钟 = 240 或 0）折算自然等于累计量，与旧口径一致。
+
+    单位核对（**错一个量级结论就反**）：
+      - klines 的 volume = **股**（hithink market history 原生是股；
+        fallback_kline 已把腾讯日 K 的手 ×100 转成股 —— 两个源同口径）
+      - 腾讯分时的累计量 = **手**
+      → 折算前必须把分时累计量 ×100 换成股再比。
+        （口径依据：stock_monitor.py 同款闸已实测过 600728
+         「20 日均量 552,939 手，两源一致」。）
+
+    取不到分时数据 → 返回 None（判定层按「量比未知」处理，不静默当 0）。
+    """
+    if not vols_hist:
+        return None
+    vol20 = sum(vols_hist[-20:]) / 20          # 股
+    if not vol20:
+        return None
+    elapsed = _trading_minutes_elapsed()
+    if elapsed <= 0:
+        # 开盘前 / 非交易时段：用最近一根（已收盘）的量，无折算意义
+        return None
+    prefix = "sh" if str(market) == "sh" else "sz"
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={prefix}{code}"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            d = json.loads(resp.read().decode("utf-8", "ignore"))
+        rows = (((d.get("data") or {}).get(f"{prefix}{code}") or {})
+                .get("data", {}).get("data") or [])
+        if not rows:
+            return None
+        last = rows[-1].split()
+        if len(last) < 3:
+            return None
+        cum_vol = float(last[2]) * 100        # 手 → 股
+        projected = cum_vol / elapsed * 240
+        return round(projected / vol20, 2)
+    except Exception:
+        return None
+
+
 def evaluate(entry, quote, klines):
-    """按 reactivate_rule 判定，返回 (verdict, checks, metrics)"""
+    """按 reactivate_rule 判定，返回 (verdict, checks, metrics, mode)"""
     price = quote["price"]
     closes = [k["close"] for k in klines]
     lows = [k["low"] for k in klines]
     vols = [k["volume"] for k in klines]
     rule = entry.get("reactivate_rule") or {}
     checks = []
+
+    # 2026-12-22：量比分「盘中折算」与「收盘口径」两套。
+    #   盘中（含未走完的当日 bar）→ 用折算量比；收盘后 → 用当日量 ÷ 20 日均量。
+    #   vol_ratio_20d 保留旧字段名与旧口径（收盘口径），保持存档可回溯。
+    vol_ratio_intraday = None
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    is_today_bar = str(klines[-1].get("date", ""))[:10] == today_str
+    # 分母只取**已收盘**的交易日：盘中当日 bar 是未走完的，混进 20 日均量会拉低分母、
+    # 抬高量比，虚增放量程度。
+    completed_vols = vols[:-1] if is_today_bar else vols
+    elapsed = _trading_minutes_elapsed()
+    if is_today_bar and elapsed > 0:
+        vol_ratio_intraday = _intraday_vol_ratio(
+            entry.get("code"), entry.get("market") or _mkt(entry.get("code")), completed_vols)
+    # 收盘口径（旧字段名，保持存档可回溯）：当日量 ÷ 含当日的 20 日均量
+    vol_ratio_close = (round(vols[-1] / (sum(vols[-20:]) / 20), 2)
+                       if len(vols) >= 20 else None)
+    # 判定用值：
+    #   盘中 → 用折算量比；分时取不到则**判否并明说「量比取不到」**，
+    #          绝不退回收盘口径（盘中用「部分日量 ÷ 全天均量」正是被修掉的那个 bug，
+    #          退化路径不能把它请回来）。
+    #   收盘后 → 用收盘口径（此时当日 bar 已完整，折算与收盘口径等价）。
+    after_close = datetime.now().time() >= dtime(15, 0)
+    if vol_ratio_intraday is not None:
+        vol_ratio_effective = vol_ratio_intraday
+    elif after_close:
+        vol_ratio_effective = vol_ratio_close
+    else:
+        vol_ratio_effective = None
 
     metrics = {
         "price": price,
@@ -251,7 +353,9 @@ def evaluate(entry, quote, klines):
         "ma60": round(ma(closes, 60), 4),
         "atr14": round(atr14(klines), 4),
         "low_20d": min(lows[-20:]),
-        "vol_ratio_20d": round(vols[-1] / (sum(vols[-20:]) / 20), 2) if len(vols) >= 20 else None,
+        "vol_ratio_20d": vol_ratio_close,
+        "vol_ratio_intraday": vol_ratio_intraday,
+        "vol_ratio_effective": vol_ratio_effective,
     }
 
     if rule:
@@ -282,22 +386,39 @@ def evaluate(entry, quote, klines):
                     "value": f"近{n}日最低 {min(window)}",
                 })
         # 条件③：量能（下限=放量启动；上限=缩量回踩，2026-11-30 加）
+        # ⚠️ 2026-12-22：用 vol_ratio_effective（盘中=按分钟折算），不是收盘口径。
+        #   取不到（分时接口失败 / 非交易时段）→ None → 该条件判否并明说「量比取不到」，
+        #   不把 None 当 0 静默判否。
         if rule.get("volume_ratio_min"):
             need = float(rule["volume_ratio_min"])
-            vr = metrics["vol_ratio_20d"] or 0
-            checks.append({
-                "name": f"量比≥{need}",
-                "ok": vr >= need,
-                "value": f"{vr}",
-            })
+            vr = metrics["vol_ratio_effective"]
+            if vr is None:
+                checks.append({
+                    "name": f"量比≥{need}",
+                    "ok": False,
+                    "value": "量比取不到（分时数据缺失）",
+                })
+            else:
+                checks.append({
+                    "name": f"量比≥{need}",
+                    "ok": vr >= need,
+                    "value": f"{vr}" + ("（盘中折算）" if metrics.get("vol_ratio_intraday") else ""),
+                })
         if rule.get("volume_ratio_max"):
             cap = float(rule["volume_ratio_max"])
-            vr = metrics["vol_ratio_20d"] or 0
-            checks.append({
-                "name": f"量比≤{cap}",
-                "ok": 0 < vr <= cap,
-                "value": f"{vr}",
-            })
+            vr = metrics["vol_ratio_effective"]
+            if vr is None:
+                checks.append({
+                    "name": f"量比≤{cap}",
+                    "ok": False,
+                    "value": "量比取不到（分时数据缺失）",
+                })
+            else:
+                checks.append({
+                    "name": f"量比≤{cap}",
+                    "ok": 0 < vr <= cap,
+                    "value": f"{vr}" + ("（盘中折算）" if metrics.get("vol_ratio_intraday") else ""),
+                })
         mode = "custom"
     else:
         # 默认规则：未创 20 日新低 + 站上 MA5 或 MA10
@@ -322,19 +443,28 @@ def evaluate(entry, quote, klines):
     # 例：603175 条件是不破 78.89，现价 101（+28%）——进去就是追高，不是重入。
     refs = []
     if rule.get("above_ma"):
-        refs.append(ma(closes, int(rule["above_ma"])))
+        refs.append(("MA%s" % rule["above_ma"], ma(closes, int(rule["above_ma"]))))
     if rule.get("low_anchor"):
-        refs.append(float(rule["low_anchor"]))
+        refs.append(("低点锚", float(rule["low_anchor"])))
     if refs and verdict in ("READY", "DEFAULT_OK"):
-        nearest = min(r for r in refs if r)
+        # ⚠️ 2026-12-22 修（口径 bug）：原代码 `nearest = min(r for r in refs if r)`
+        #   取的是**数值最小**的那个 ref，与文档口径「MA20 与 low_anchor 取近端」
+        #   不一致 —— low_anchor 通常比 MA20 低很多，于是永远选 low_anchor，
+        #   现价距 low_anchor 的涨幅被误当成「距触发位」。
+        #   实测观察池 13 条里有 5 条因此判错（002452 / 159299 / 603876 /
+        #   301660 / 300302）：明明站在 MA20 上方只高 4~5%，却被判 STALE「追高」。
+        #   正确口径：**取距现价最近的 ref**（哪个 ref 才是真正的重入触发位）。
+        nearest_name, nearest = min(refs, key=lambda kv: abs(price / kv[1] - 1))
         dist = price / nearest - 1
         metrics["dist_to_trigger_pct"] = round(dist * 100, 1)
+        metrics["trigger_ref"] = nearest_name
+        metrics["trigger_ref_price"] = round(nearest, 4)
         if dist > STALE_DIST_MAX:
             verdict = "STALE"
             checks.append({
                 "name": "条件过期",
                 "ok": False,
-                "value": (f"现价距最近触发位 {nearest:.3f} 已 +{dist * 100:.1f}%"
+                "value": (f"现价距最近触发位 {nearest_name} {nearest:.3f} 已 +{dist * 100:.1f}%"
                           f"（阈值 {STALE_DIST_MAX * 100:.0f}%），属追高不重入"),
             })
     return verdict, checks, metrics, mode
