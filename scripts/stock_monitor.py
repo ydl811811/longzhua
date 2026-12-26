@@ -414,9 +414,35 @@ def state_pending_gate(state, code, tier, rounds_needed):
             fresh = (now.timestamp() - float(cur['ts_epoch'])) <= 420
         except (TypeError, ValueError):
             fresh = False
+    # ── 2026-12-21 修「重放」：放行过就别再放行 ──────────────────────
+    # 问题：旧实现在放行时 `pend.pop(code)` 清零计数 → 下一轮 cron 又从 1 数 →
+    #   数到 2 又放行 → **同一条件持续成立时每 5 分钟重放一次**。
+    #   实例：600900 长江电力 12-21 推了 4 次同款建仓信号
+    #   （10:55 / 11:05 / 11:15 / 11:25，全是「当日最低 30.11~30.17 下穿 30.32」）。
+    #   影响面：全池 8 只带 confirm_rounds:2 的 pullback 候选。
+    # 修法：放行后**保留 pending 条目并标记 fired**，不再清零。
+    #   后续轮次条件仍成立 → 看到 fired → 静默（不推）。
+    #   条件失效 → state_pending_clear() 清掉条目（含 fired 标记）→ 下次重新计数重新放行。
+    #   ⚠ 不能改成「当日去重」：state_should_trigger 的「条件成立即推」
+    #     （2026-11-18 老大定，test_repeat_notify.py A2/A4/B2/B4 已锁定）
+    #     管的是「事件类」；本闸管的是「连续确认」，语义不同，要分开。
+    # ⚠ 跨日由 state_pending_gate 顶部清空 date/pending 处理，跨日仍会重新放行。
+    if cur.get('fired') and fresh and cur.get('tier') == tier:
+        # 已放行过，且本轮「连续」未中断（7 分钟内）→ 同一条件持续成立，静默
+        # ⚠ 保留 fired_at（首次推送时刻）—— 覆盖掉会变成「已推送过（本日）」，
+        #   丢掉「几点推的」这个有用信息（cron 日志里对得上）。
+        pend[code] = {'tier': tier, 'rounds': int(cur.get('rounds', 0) or 0),
+                      'fired': True,
+                      'fired_at': cur.get('fired_at') or now.strftime('%H:%M'),
+                      'ts': now.strftime('%H:%M'), 'ts_epoch': now.timestamp()}
+        return False, (f'已推送过（{cur.get("fired_at") or "本日"}），'
+                       f'同一条件持续成立，不重复推送')
     cnt = (int(cur.get('rounds', 0)) + 1) if fresh else 1
     if cnt >= n:
-        pend.pop(code, None)
+        # 放行：保留条目并标记 fired（不再 pend.pop）→ 下一轮不会重放
+        pend[code] = {'tier': tier, 'rounds': cnt, 'fired': True,
+                      'fired_at': now.strftime('%H:%M'),
+                      'ts': now.strftime('%H:%M'), 'ts_epoch': now.timestamp()}
         return True, ''
     pend[code] = {'tier': tier, 'rounds': cnt,
                   'ts': now.strftime('%H:%M'), 'ts_epoch': now.timestamp()}
@@ -1340,6 +1366,30 @@ def get_atr14(code, market='sz'):
 
     atr = None
     if len(rows) >= 15:
+        # ── 2026-12-22 修：剔除「当日未完成 bar」再算 ATR ────────────────
+        # 背景：hithink history 的最后一根通常是**当日正在形成的 bar**，
+        # 盘中它的高/低/量都还没定稿，混进 ATR14 会让 ATR 系统性偏大，
+        # 连带把所有「(entry_max−SL)/ATR ≥ 1.5」这类倍数闸判红。
+        # 实测 2026-12-22：603305 含当日 ATR 0.6157 → C4 1.48 报红（假失败）；
+        # 剔除当日后 ATR 0.6007 → C4 1.51 过闸，且当日那根没参与 = 状态翻转。
+        # 全池 22 只实测 Δ −12.3% ~ +12.0%，是闸值不稳定的真根因。
+        # 口径与 skill 一致（position-exit-analysis §方法-1：「算日线指标前必须
+        # 剔除当日未完成 bar」），此处只是把文档口径落到代码里。
+        today_d = datetime.now().date()
+        closed = []
+        for r in rows:
+            try:
+                d = datetime.fromtimestamp(r['date_ms'] / 1000).date()
+            except Exception:
+                closed.append(r)          # 日期解析不了就保留，不因解析失败丢数据
+                continue
+            if d < today_d:
+                closed.append(r)
+        # 剔除当日后仍优先用 closed（哪怕不足 15 根）：ATR14 需要 15 根才凑得
+        # 14 个 TR，少几根时用 13 个 TR 也远好过把**未定稿**的当日 bar 混进去。
+        # 只有 closed 少到连 5 根都没有时，ATR 才完全不可信，才退回原始 rows。
+        if len(closed) >= 5:
+            rows = closed
         trs, prev = [], None
         for r in rows[-15:]:
             h, low_, c = r['high_price'], r['low_price'], r['close_price']
@@ -1900,6 +1950,24 @@ def check_watched(code, name, market, cfg, state):
 
     _lbl_up = _price_label('up')
     _lbl_down = _price_label('down')
+
+    # ── 2026-12-21 修「pending 泄漏」：穿越条件不成立就统一清计数 ──────────
+    # 为什么放在这里：连续确认闸的计数（state_pending_gate）一旦放行过，会在
+    #   pending 里留一个 fired 标记（防同一条件重放）。但**条件失效时必须清掉**，
+    #   否则 fired 标记永久挂着 → 条件恢复后再也不推送（比刷屏更糟：静默漏信号）。
+    # 旧代码只在「_confirm_gate 失败」这一个 return 点清 pending
+    #   （第 2118 行附近），而 pullback 分支有 6+ 个 return 点
+    #   （未下穿 / 现价超触发位 / 跌破接货区下沿 / 开盘即越过 / 今日已下穿…），
+    #   走那些路径时 pending 不清 → fired 标记泄漏。
+    # 治本：把清理提到**穿越判定之后、所有分支之前** —— 条件不成立就清，
+    #   一次覆盖全部 return 路径，不需要逐个加。
+    # ⚠ 只清本票的 pending，不动其它票。
+    # ⚠ 「已破止损」在穿越判定之前就 return 了 → 那条路径的 pending 不清，
+    #   但止损出局后条目应被移出池，pending 残留无害（下次条件成立时会因
+    #   7 分钟连续性校验失败而重新计数）。
+    _cross_ok = cross_up or cross_down
+    if not _cross_ok:
+        state_pending_clear(state, code)
 
     def _confirm_gate(cfg, data, price, day_low):
         """YAML 声明的「确认条件」逐条硬校验（缺省不校验）。
