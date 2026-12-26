@@ -41,6 +41,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 import yaml
 
@@ -80,13 +81,43 @@ def sh_json(cmd, timeout=90):
         return None
 
 
+# ETF 前缀（与 pool_prune._history 同一套；`market history-batch` 不覆盖 ETF）
+ETF_PREFIXES = ("159", "510", "512", "513", "515", "516", "518",
+                "560", "562", "588", "589")
+
+
 def hist(code, market):
-    """日线 → [(open, close, high, low)]。取不到返回 []。"""
+    """日线 → [(open, close, high, low)]。取不到返回 []。
+
+    ⚠ **ETF 必须走 `fund history`**：`market history-batch` 不覆盖 ETF
+    （159/510/512/513… 全部 bars=0），ETF 条目会被整条 `continue` 掉、
+    在踢票表里根本看不见（2026-12-22 实测 159530 bars=0，改后 372 根）。
+    两接口返回结构不同：market 是 `data.item[0].item`（嵌套），
+    fund 是 `data.item`（平铺）——下面的两级兜底同时覆盖两者。
+
+    ⚠ **end-ms 必须取「当天收盘时刻」，不能写死远期常量**（2026-12-24 实测）：
+    远期常量（如 1799999999999 = 2027-01-15）会让请求窗口跨到**尚无数据的未来交易日**，
+    上游直接返回 `FUYAO_5003 Data source unavailable`（rc=4, retryable:true），
+    **整批原子失败** → hist() 返回 [] → 加票表整列「取数失败」（12-24 换血清单 24 处，
+    candidates 里 main 16 条 / short 8 条 全部 ok=false）。
+    实测边界（同一天同一代码）：end-ms = 当日 00:00 → OK；end-ms = 次日 00:00-1 → OK；
+    end-ms = 次日 00:00 → 5003；远期常量 → 5003。
+    正确口径：`end-ms = now`（当天任意时刻，含当日已收盘的日线）。
+    """
+    code = str(code)
     suffix = "SH" if market == "sh" else "SZ"
-    d = sh_json(["hithink-finance", "--source", "remote", "market", "history-batch",
-                 "--thscodes", f"{code}.{suffix}",
-                 "--start-ms", "1750000000000", "--end-ms", "1799999999999",
-                 "--format", "json"])
+    ths = f"{code}.{suffix}"
+    end_ms = str(int(time.time() * 1000))
+    if code[:3] in ETF_PREFIXES:
+        d = sh_json(["hithink-finance", "--source", "remote", "fund", "history",
+                     "--thscode", ths,
+                     "--start-ms", "1750000000000", "--end-ms", end_ms,
+                     "--format", "json"])
+    else:
+        d = sh_json(["hithink-finance", "--source", "remote", "market", "history-batch",
+                     "--thscodes", ths,
+                     "--start-ms", "1750000000000", "--end-ms", end_ms,
+                     "--format", "json"])
     if not d:
         return []
     try:
