@@ -31,6 +31,23 @@ STRATEGY_PREFIX = 'eod_strategy_'
 import yaml
 
 
+def fmt_px(v):
+    """价格格式化：保留台账原始小数位（最多 3 位），不做四舍五入丢精度。
+
+    台账档位精度不统一：159530 TP1=1.45（2 位）、589070 TP1=0.807（3 位）、
+    600728 SL=4.017（3 位）。固定 .2f 会把 0.807 显示成 0.81 —— 数字本身就失真。
+    规则：去掉尾随 0，但至少保留 1 位小数；整数型（28.0）显示为 28.00 与 .2f 口径一致。
+    """
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return str(v)
+    s = f"{f:.3f}".rstrip('0')
+    if s.endswith('.'):
+        s += '0'
+    return s
+
+
 def load_targets():
     """
     从 monitor_positions.yaml 读真实持仓（status=holding）
@@ -778,15 +795,19 @@ def build_report(data, holdings, candidates, source='实时', phase='auction', s
         if sl and sl > 0:
             sl_dist = (cur - sl) / sl * 100
             if sl_dist < 0:
-                sl_alerts.append(f"  🔴 {name}: 已破止损{sl:.2f} {sl_dist:.1f}% (现价{cur:.3f})")
+                sl_alerts.append(f"  🔴 {name}: 已破止损{fmt_px(sl)} {sl_dist:.1f}% (现价{cur:.3f})")
             elif sl_dist <= 3.0:
-                sl_alerts.append(f"  🟠 {name}: 距止损{sl:.2f}仅{sl_dist:.1f}% (现价{cur:.3f})")
+                sl_alerts.append(f"  🟠 {name}: 距止损{fmt_px(sl)}仅{sl_dist:.1f}% (现价{cur:.3f})")
         if tp1 and tp1 > 0:
             tp_dist = (tp1 - cur) / cur * 100
+            # ⚠️ 2026-12-25 修：标签「TP1」与数字之间必须留空格；
+            #   价格用 fmt_px() 而非固定 .2f —— 台账有 3 位小数的档位
+            #   （589070 TP1=0.807、159530 SL=1.241、159516 TP1=0.547、600728 SL=4.017），
+            #   .2f 会四舍五入成 0.81/1.24/0.55/4.02，数字本身就失真。
             if 0 <= tp_dist <= 3.0:
-                tp_alerts.append(f"  {name}: 距TP1{tp1:.2f}仅{tp_dist:.1f}% (现价{cur:.3f})")
+                tp_alerts.append(f"  {name}: 距 TP1 {fmt_px(tp1)} 仅{tp_dist:.1f}% (现价{cur:.3f})")
             elif tp_dist < 0:
-                tp_alerts.append(f"  🎯 {name}: 已过TP1{tp1:.2f} {abs(tp_dist):.1f}% (现价{cur:.3f})")
+                tp_alerts.append(f"  🎯 {name}: 已过 TP1 {fmt_px(tp1)} {abs(tp_dist):.1f}% (现价{cur:.3f})")
 
     if sl_alerts:
         lines.append("")
