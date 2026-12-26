@@ -362,17 +362,24 @@ def liquidate_block(lines, s, e, args, cost):
         lines[s:e] = lines[s:e] + act_indented
     else:
         # 插到 actions: 列表末尾（下一个同级 key 之前）
+        # ★ 边界约束：扫描**不得越过本持仓块尾 e**。
+        #   2026-12-24 实测 bug：本扫描用 `while j < len(lines)`，在 actions 是本块
+        #   最后一个 key 的条目上会一路扫到**下一个 position 块**（如 605128 →
+        #   588080 的 name 行），把 sell 记录插进别的持仓 → YAML 解析直接失败。
+        #   live 台账 25 条持仓里 2 条（605128 / 159516）踩这个坑。
         base = len(lines[ai]) - len(lines[ai].lstrip())
         j = ai + 1
-        while j < len(lines):
+        while j < e:
             ln = lines[j]
             if not ln.strip():
                 j += 1
                 continue
-            ind = len(ln) - len(ln.lstrip())
+            ind = len(ln) - len(lines[j].lstrip())
             if ind <= base and not re.match(r"^\s*-\s", ln):
                 break
             j += 1
+        if j > e:
+            j = e
         # live 台账的 YAML 列表风格：列表项 '- key: v' 与 key 同缩进，
         # 续行比 key 多 2 空格（实测：'  actions:' / '  - date: ...' / '    time: ...'）
         act_indented = []
