@@ -92,10 +92,13 @@ _LP = _load('lp', _SCRIPTS / 'liquidate_position.py')
 #   印花税 = 0.0005，仅股票卖出单边
 #     证据：300537 卖 2,078.00 → 印花 1.04 = 2078 × 0.0005 ✓
 #   ETF 佣金率 = 0.00005，0.1 元起收；ETF 免印花税
-#     证据：159996 卖 694.50 → 0.10（694.5×0.00005=0.035 < 0.1 → 按起收 0.1）
+#     证据（卖出）：159996 卖 694.50 → 0.10（694.5×0.00005=0.035 < 0.1 → 按起收 0.1）
+#     证据（买入）：159516 买 2,645.00 → 0.13（2645×0.00005=0.13225 → 0.13，2026-12-20 交割单实证）
+#                   159928 买 1,050.00 → 0.10（1050×0.00005=0.0525 < 0.1 → 起收 0.1）
 #   过户费 = 0（银河 8836 深沪两市实测均为 0，别默认加 0.02）
 #     证据：600728 买 11,250 → 9.67 全是佣金；卖 10,575 → 14.38 = 9.09+5.29 全是佣金+印花
 #   ⚠ 5 元起收只在「按费率算出的佣金低于 5 元」时生效，不能当成「股票佣金恒为 5 元」
+#   ⚠ ETF 买入/卖出佣金率相同（0.00005），ETF 买卖均免印花税 —— 别把 ETF 当股票按 0.00086 算
 FEE_TABLE = {
     'stock': {
         'comm_rate': 0.00086, 'comm_min': 5.00,
@@ -176,6 +179,14 @@ def calc_fee_check():
         (3168.00, 'stock', False, 5.00,
          '600990 买入 200@15.840 2026-12-11（2.73<5→起收5.00）'
          '｜stock_shared/monitor_positions.yaml entry_batches fee'),
+        # ★ ETF 买入口径样本（2026-12-20 老大交割单实证，堵住「ETF 买入无自检样本」缺口）
+        (2645.00, 'etf', False, 0.13,
+         '159516 买 5000@0.529 2026-11-24（佣金2645×0.00005=0.13；ETF买入免印花、免过户）'
+         '｜2026-12-20 交割单明细（合同编号 0106000021981456）'
+         '｜stock_shared/monitor_positions.yaml entry_batches[1].fee'),
+        (1050.00, 'etf', False, 0.10,
+         '159928 买 1500@0.700 2026-11-25（佣金1050×0.00005=0.0525<0.1→起收0.10）'
+         '｜stock_shared/monitor_positions.yaml entry_batches[0].fee'),
     ]
     bad = []
     for amt, kind, is_sell, expect, why in cases:
@@ -257,14 +268,26 @@ def _patch_exit_record(paths, code, extra):
         raise SystemExit(f'❌ {code} 没有 exit_record')
     base = len(lines[ei]) - len(lines[ei].lstrip())
     j = ei + 1
-    while j < len(lines):
+    # ★ 边界约束：扫描**不得越过本持仓块尾 e**（2026-12-24 加固）。
+    #   ⚠ 说清楚：这处原本**不会**在 live 台账上越界 —— 它的停止条件是
+    #     「缩进 ≤ base」，而下一个持仓的 '- code: xxx' 行缩进（0）≤ base，
+    #     所以会正常停下。故障注入实测：改前改后行为完全一致。
+    #   加这道约束是**防御性冗余**：万一将来某个持仓的下一个块用了比当前 key
+    #   更深的 '- code:' 缩进，缩进条件就会失效而穿透；用块尾 e 兜底可杜绝。
+    #   ★ 别和 liquidate_position.py 的 **actions 追加** 搞混 —— 那一处
+    #     真的会穿透（12-24 实测踩过），原因是它的停止条件多了
+    #     `and not re.match(r'^\s*-\s', ln)`，把 '- code:' 行**排除**在
+    #     break 条件之外 → 跳过它、继续扫进下一个持仓。形状像，行为不同。
+    while j < e:
         ln = lines[j]
         if not ln.strip():
             j += 1
             continue
-        if (len(ln) - len(ln.lstrip())) <= base:
+        if (len(ln) - len(lines[j].lstrip())) <= base:
             break
         j += 1
+    if j > e:
+        j = e
     add = []
     for k, v in extra.items():
         add.append(' ' * (base + 2) + f'{k}: ' + (_LP.yq(v) if isinstance(v, str) else repr(v)))
@@ -497,7 +520,7 @@ def run_batch(spec, root=None, verbose=True):
     if bad:
         raise SystemExit('❌ 费率自检失败:\n  ' + '\n  '.join(bad))
     if verbose:
-        print('  ✅ 费率自检通过（6 条交割单实证反推一致）')
+        print('  ✅ 费率自检通过（8 条交割单实证反推一致）')
 
     baks = []
     for f in (paths.positions, paths.state, paths.dlog):
@@ -607,7 +630,7 @@ def main():
         print(json.dumps({'amount': args.amount, 'kind': args.kind, 'fee': fee, 'note': note},
                          ensure_ascii=False, indent=2))
         bad = calc_fee_check()
-        print('费率自检:', '✅ 通过（6 条实证）' if not bad else '❌ ' + '; '.join(bad))
+        print('费率自检:', '✅ 通过（8 条实证）' if not bad else '❌ ' + '; '.join(bad))
         return 0 if not bad else 1
 
     if args.cmd == 'batch':
