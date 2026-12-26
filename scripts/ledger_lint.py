@@ -59,6 +59,90 @@ DEPRECATED_TOP_LEVEL = ('cleared_at', 'cleared_reason', 'historical_exit_record'
 EXIT_REQUIRED = ('exit_date', 'exit_shares', 'exit_price', 'exit_amount',
                  'realized_pnl', 'realized_pnl_pct', 'cleared_at', 'cleared_reason')
 
+# ─────────────────────────── 费用一致性校验（2026-12-20 老大定）───────────────────────────
+# 起因：159516 买入佣金被写成 0.94、159928 被写成 0.37（按「万 3.55」猜），
+# 根因是费率自检样本里 ETF 只有卖出方向、没有买入方向，且台账费用不校验。
+# 本检查让「费用与银河 8836 费率表不符」当场报出来，不等到交割单校准才发现。
+# 唯一真源 = ledger_writeback.py 的 FEE_TABLE + calc_fee()（不要在此另抄一份费率）。
+try:
+    import sys as _sys
+    _sys.path.insert(0, str(Path.home() / '.hermes/scripts'))
+    import ledger_writeback as _lw
+    _FEE_CALC = _lw.calc_fee
+    _FEE_KIND = _lw.auto_kind
+except Exception:  # pragma: no cover - 费率模块不可用时降级为跳过，不阻断 lint
+    _FEE_CALC = None
+    _FEE_KIND = None
+
+
+def _fee_kind(code, market=None):
+    """按代码/市场判费用类别；无法判断时返回 None（跳过校验，不猜）。"""
+    if _FEE_KIND is None:
+        return None
+    return _FEE_KIND(str(code), market)
+
+
+def check_fees(mp, rep):
+    """校验台账里每一笔成交的费用是否与银河 8836 费率表一致。
+
+    覆盖 entry_batches / actions / partial_sells / exit_record 四处。
+    缺费用不报错（App「成交」页截图常常不显示佣金），但**记了且与费率表不符 → ERROR**。
+    """
+    if _FEE_CALC is None:
+        rep.warn('FEE_CHECK', 'ledger_writeback.py 不可用，跳过费用一致性校验')
+        return
+
+    positions = mp.get('positions') or [] if isinstance(mp, dict) else []
+
+    def cmp_fee(code, market, amount, is_sell, fee, where, note=None):
+        if fee is None or amount is None:
+            return
+        kind = _fee_kind(code, market)
+        if kind is None:
+            return
+        try:
+            expect = _FEE_CALC(float(amount), kind, is_sell=is_sell)[0]
+        except Exception:
+            return
+        if abs(float(fee) - expect) > 0.011:
+            rep.err('FEE_MISMATCH',
+                    f'{code} {where}: fee={fee} ≠ 按费率表应为 {expect}'
+                    f'（{kind} {"卖" if is_sell else "买"} {float(amount):.2f}）'
+                    + (f'｜{note}' if note else ''))
+
+    for p in positions:
+        if not isinstance(p, dict):
+            continue
+        code = p.get('code')
+        market = p.get('market')
+
+        for b in (p.get('entry_batches') or []):
+            if not isinstance(b, dict) or b.get('type') != 'buy':
+                continue
+            cmp_fee(code, market, b.get('amount'), False,
+                    b.get('fee') if b.get('fee') is not None else b.get('fee_est'),
+                    f"entry_batches[{b.get('date')}]")
+
+        for a in (p.get('actions') or []):
+            if not isinstance(a, dict) or a.get('type') != 'buy':
+                continue
+            cmp_fee(code, market, a.get('amount'), False,
+                    a.get('fee') if a.get('fee') is not None else a.get('fee_est'),
+                    f"actions[{a.get('date')}]")
+
+        for i, ps_ in enumerate(p.get('partial_sells') or []):
+            if not isinstance(ps_, dict):
+                continue
+            cmp_fee(code, market, ps_.get('amount'), True,
+                    ps_.get('fee') if ps_.get('fee') is not None else ps_.get('fee_est'),
+                    f"partial_sells[{i}]")
+
+        er = p.get('exit_record')
+        if isinstance(er, dict):
+            cmp_fee(code, market, er.get('exit_amount'), True, er.get('fee'),
+                    f"exit_record[{er.get('exit_date')}]", er.get('fee_note'))
+
+
 
 class Report:
     def __init__(self):
@@ -347,6 +431,7 @@ def main():
         rep.err('FILE', f'funds_log.txt 不存在: {FUNDS}')
 
     check_positions(mp, rep)
+    check_fees(mp, rep)
     check_state(ps, mp, rep)
     check_decision_log(dl, rep)
 
